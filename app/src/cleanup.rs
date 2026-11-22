@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, State};
 use toolbox_core::cleaner::admin::{self, AdminJob, AdminResult};
-use toolbox_core::cleaner::engine::{self, CleanResult};
+use toolbox_core::cleaner::engine::{self, CleanResult, FreeSpace};
 use toolbox_core::cleaner::guard::GuardConfig;
 use toolbox_core::cleaner::{KEPT, Rule, RuleGroup, protect};
 use toolbox_core::proc::Cancel;
@@ -125,12 +126,46 @@ fn stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
+const LOCAL: usize = 0;
+const ADMIN: usize = 1;
+
+/// One progress bar for the two cleans that run at once: the window's own folders and the admin helper's
+/// Windows items. While the quick local deletes run, the bar names what they are on; then the helper's item.
+struct Lanes {
+    app: AppHandle,
+    /// Each lane's (done, total, current item), and when the bar last redrew.
+    parts: Mutex<([(usize, usize, String); 2], Instant)>,
+}
+
+impl Lanes {
+    fn new(app: AppHandle, admin_waiting: bool) -> Lanes {
+        let wait = if admin_waiting { "Waiting for you to allow admin access for the Windows items" } else { "" };
+        Lanes { app, parts: Mutex::new(([(0, 0, String::new()), (0, 0, wait.to_string())], Instant::now() - Duration::from_secs(1))) }
+    }
+
+    fn report(&self, lane: usize, done: usize, total: usize, current: &str) {
+        let mut guard = self.parts.lock().unwrap();
+        let (p, last) = &mut *guard;
+        p[lane] = (done, total, current.to_string());
+        let (d, t) = (p[LOCAL].0 + p[ADMIN].0, p[LOCAL].1 + p[ADMIN].1);
+        // Parallel deletes finish dozens of items a second; redraw at most every 100 ms, and always at the end.
+        if last.elapsed() < Duration::from_millis(100) && done < total {
+            return;
+        }
+        *last = Instant::now();
+        let local_busy = p[LOCAL].0 < p[LOCAL].1;
+        let current = if local_busy || p[ADMIN].2.is_empty() { &p[LOCAL].2 } else { &p[ADMIN].2 };
+        progress(&self.app, d, t, current);
+    }
+}
+
 /// Runs the elevated helper and waits, following its progress file. Err("declined") when admin was refused.
-fn run_admin_job(app: &AppHandle, mode: &str, rule_ids: Vec<String>, stop_file: Option<String>) -> Result<AdminResult, String> {
+/// `unmeasured`: the window cleans at the same time and measures the drive itself.
+fn run_admin_job(mode: &str, rule_ids: Vec<String>, stop_file: Option<String>, unmeasured: bool, report: &dyn Fn(usize, usize, &str)) -> Result<AdminResult, String> {
     let jobs = toolbox_core::toolbox::jobs();
     let s = stamp();
     let file = |n: &str| jobs.join(format!("clean-{n}-{s}.{}", if n == "job" || n == "result" { "json" } else { "txt" })).to_string_lossy().into_owned();
-    let job = AdminJob { mode: mode.into(), rule_ids, result_file: file("result"), progress_file: file("progress"), log_file: Some(engine::log_path()), stop_file };
+    let job = AdminJob { mode: mode.into(), rule_ids, result_file: file("result"), progress_file: file("progress"), log_file: Some(engine::log_path()), stop_file, unmeasured };
     let job_path = jobs.join(format!("clean-job-{s}.json"));
     std::fs::write(&job_path, serde_json::to_string(&job).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let p = admin::launch(&job_path)?;
@@ -142,7 +177,7 @@ fn run_admin_job(app: &AppHandle, mode: &str, rule_ids: Vec<String>, stop_file: 
             if let Some(last) = lines.get(read..).and_then(|l| l.last()) {
                 let (n, cur) = last.split_once('\t').unwrap_or(("", last));
                 let (d, t) = n.split_once('/').unwrap_or(("0", "0"));
-                progress(app, d.parse().unwrap_or(0), t.parse().unwrap_or(0), cur);
+                report(d.parse().unwrap_or(0), t.parse().unwrap_or(0), cur);
             }
             read = lines.len();
         }
@@ -167,7 +202,7 @@ fn run_admin_job(app: &AppHandle, mode: &str, rule_ids: Vec<String>, stop_file: 
 pub async fn cln_scan_admin(app: AppHandle) -> Result<String, String> {
     let ids: Vec<String> = app.state::<AppState>().cln.lock().unwrap().rules.iter().filter(|r| r.needs_admin).map(|r| r.id.clone()).collect();
     let a = app.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || run_admin_job(&a, "scan", ids, None)).await.map_err(|e| e.to_string())??;
+    let r = tauri::async_runtime::spawn_blocking(move || run_admin_job("scan", ids, None, false, &|d, t, c| progress(&a, d, t, c))).await.map_err(|e| e.to_string())??;
     let total = {
         let st = app.state::<AppState>();
         let mut c = st.cln.lock().unwrap();
@@ -233,23 +268,34 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
         let mut declined = false;
         let mut error = None;
         let mut result = CleanResult::default();
-        if !helper.is_empty() {
-            let _ = app.emit("cln-phase", "Cleaning Windows items…");
-            let stop_file = st.cln.lock().unwrap().stop_file.clone();
-            match run_admin_job(&app, "clean", helper.iter().map(|r| r.id.clone()).collect(), stop_file) {
-                Ok(r) => {
-                    result = CleanResult { freed: r.freed, items: r.items, problems: r.problems, stopped: r.stopped, logged: true };
-                    admin::apply(&r, &mut st.cln.lock().unwrap().rules);
-                }
-                Err(e) if e == "declined" => declined = true,
-                Err(e) => error = Some(e),
+        // Both at once: the helper's Windows items (Update Cleanup alone can take minutes) and the window's own
+        // folders, which are disjoint. Free space is then measured once around both, so neither counts the
+        // other's bytes, and one TOTAL row makes it one run in History.
+        let both = !helper.is_empty() && !local.is_empty();
+        let before = both.then(|| FreeSpace::now(engine::drives_for(&local)));
+        let _ = app.emit("cln-phase", if helper.is_empty() || both { "Cleaning…" } else { "Cleaning Windows items…" });
+        let lanes = Lanes::new(app.clone(), !helper.is_empty());
+        let stop_file = st.cln.lock().unwrap().stop_file.clone();
+        let helper_ids: Vec<String> = helper.iter().map(|r| r.id.clone()).collect();
+        let (admin_out, local_out) = std::thread::scope(|s| {
+            let lanes = &lanes;
+            let admin_lane = (!helper_ids.is_empty()).then(|| s.spawn(move || run_admin_job("clean", helper_ids, stop_file, both, &|d, t, c| lanes.report(ADMIN, d, t, c))));
+            let local_out = (!local.is_empty()).then(|| {
+                let clean = if both { engine::clean_unmeasured } else { engine::clean };
+                clean(&mut local, &|d, t, c| lanes.report(LOCAL, d, t, c), false, elevated, None, Some(&stop))
+            });
+            (admin_lane.map(|h| h.join().unwrap_or_else(|_| Err("The admin helper stopped unexpectedly.".into()))), local_out)
+        });
+        match admin_out {
+            Some(Ok(r)) => {
+                result = CleanResult { freed: r.freed, items: r.items, problems: r.problems, stopped: r.stopped, logged: true };
+                admin::apply(&r, &mut st.cln.lock().unwrap().rules);
             }
+            Some(Err(e)) if e == "declined" => declined = true,
+            Some(Err(e)) => error = Some(e),
+            None => {}
         }
-        if !local.is_empty() {
-            let _ = app.emit("cln-phase", "Cleaning…");
-            let a = app.clone();
-            let report = move |d: usize, t: usize, cur: &str| progress(&a, d, t, cur);
-            let r = engine::clean(&mut local, &report, false, elevated, None, Some(&stop));
+        if let Some(r) = local_out {
             result.freed += r.freed;
             result.items += r.items;
             result.problems += r.problems;
@@ -258,6 +304,14 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
             for done in local {
                 if let Some(x) = c.rules.iter_mut().find(|x| x.id == done.id) {
                     x.items = done.items;
+                }
+            }
+        }
+        if let Some(before) = before {
+            result.freed = before.freed_since();
+            if result.items > 0 {
+                if let Err(e) = engine::append_total(result.freed, None) {
+                    engine::write_error(&format!("Could not write runs.csv: {e}"));
                 }
             }
         }

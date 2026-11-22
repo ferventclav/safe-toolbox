@@ -1,5 +1,6 @@
 //! One "Update selected" press. Admin items go to the elevated helper in one batch (one UAC prompt); the
 //! user-level tools (Scoop, npm, pip, rustup, claude) run here as the user, so their files stay the user's.
+//! The two lanes run at the same time; a tool waits for the helper only when the helper updates what it needs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -47,6 +48,44 @@ pub struct UpdateRun<'a> {
     changed: Changed<'a>,
     status: Status<'a>,
     summary: RunSummary,
+    /// The latest status of each lane (admin helper, as-you tools); the window shows both on one line.
+    lanes: Mutex<[String; 2]>,
+}
+
+const ADMIN: usize = 0;
+const USER: usize = 1;
+
+/// The as-you tools that wait for the admin batch instead of running beside it: one whose runtime the batch
+/// updates (npm and Claude Code while Node.js installs, pip while Python does, rustup while Rust does, Scoop
+/// while Git does), and Python while its before-and-after test is on, because an app updating mid-test (Office,
+/// a PDF tool) would look like the Python update broke it.
+pub fn wait_for_admin(admin: &[UpdateItem], test_after_update: bool) -> HashSet<UpdateSource> {
+    let mut w = HashSet::new();
+    if admin.is_empty() {
+        return w;
+    }
+    if test_after_update {
+        w.insert(UpdateSource::Python);
+    }
+    for i in admin {
+        let id = i.id.to_lowercase();
+        if id.starts_with("openjs.nodejs") || id.starts_with("nodejs") {
+            w.extend([UpdateSource::Node, UpdateSource::ClaudeCode]);
+        }
+        if id.starts_with("python") {
+            w.insert(UpdateSource::Python);
+        }
+        if id.starts_with("rustlang.") || id.starts_with("rustup") || id == "rust" || id.starts_with("rust-") {
+            w.insert(UpdateSource::Rust);
+        }
+        if id.starts_with("anthropic.claudecode") || id == "claude-code" {
+            w.insert(UpdateSource::ClaudeCode);
+        }
+        if matches!(id.as_str(), "git.git" | "git" | "git.install") {
+            w.insert(UpdateSource::Scoop);
+        }
+    }
+    w
 }
 
 fn pip_install(scope: Option<&str>, upgrade: bool) -> Vec<String> {
@@ -66,7 +105,15 @@ fn keep(item: &mut UpdateItem, r: &ProcResult) {
 
 impl<'a> UpdateRun<'a> {
     pub fn new(settings: Settings, stop: StopHandle, changed: Changed<'a>, status: Status<'a>) -> Self {
-        UpdateRun { settings, stop, changed, status, summary: RunSummary::default() }
+        UpdateRun { settings, stop, changed, status, summary: RunSummary::default(), lanes: Mutex::default() }
+    }
+
+    /// Sets one lane's status and shows both lanes' latest on one line.
+    fn say(&self, lane: usize, text: &str) {
+        let mut l = self.lanes.lock().unwrap();
+        l[lane] = text.to_string();
+        let line: Vec<&str> = l.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        (self.status)(&line.join(" · "));
     }
 
     fn set(&self, item: &mut UpdateItem, status: ItemStatus, message: Option<&str>) {
@@ -90,6 +137,12 @@ impl<'a> UpdateRun<'a> {
         append(std::path::Path::new(&self.summary.log_file), text);
     }
 
+    /// A heading, the output and the exit code in one write, so the admin helper writing to the same log at
+    /// the same time can't land between them.
+    fn log_block(&self, heading: &str, r: &ProcResult) {
+        self.log(&format!("{heading}\n{}exit {}", r.output, r.exit_code));
+    }
+
     pub fn run(&mut self, requested: Vec<UpdateItem>) -> (Vec<UpdateItem>, RunSummary) {
         // Hidden items are unsafe by policy; never act on one, whatever the caller passed. One item per key.
         let mut seen = HashSet::new();
@@ -109,44 +162,32 @@ impl<'a> UpdateRun<'a> {
             self.set(i, ItemStatus::Queued, Some("Waiting"));
         }
 
-        let admin: Vec<usize> = (0..items.len()).filter(|&k| items[k].needs_admin).collect();
-        if !admin.is_empty() && !self.stop.requested() {
-            self.run_admin(&mut items, &admin, &stamp);
-            for &k in &admin {
-                if items[k].retry_locally && items[k].source == UpdateSource::Apps && !self.stopped(&mut items[k]) {
-                    self.retry_locally(&mut items[k]);
+        let order: Vec<String> = items.iter().map(UpdateItem::key).collect();
+        let (mut admin, mut user): (Vec<UpdateItem>, Vec<UpdateItem>) = items.into_iter().partition(|i| i.needs_admin);
+        let waits = wait_for_admin(&admin, self.settings.test_after_update);
+        let restore_point = self.settings.restore_point;
+        let mut settings = std::mem::take(&mut self.settings);
+        let mut admin_notes = Vec::new();
+        let mut user_notes = Vec::new();
+        {
+            let this = &*self;
+            std::thread::scope(|s| {
+                let lane = (!admin.is_empty()).then(|| s.spawn(|| this.admin_lane(&mut admin, &stamp, restore_point)));
+                this.user_lane(&mut user, &|src| !waits.contains(&src), &mut settings, &mut user_notes, &stamp);
+                if let Some(h) = lane {
+                    if user.iter().any(|i| waits.contains(&i.source) && i.status == ItemStatus::Queued) {
+                        this.say(USER, "The rest waits for the app installs to finish");
+                    }
+                    admin_notes = h.join().unwrap_or_default();
                 }
-            }
+                this.user_lane(&mut user, &|src| waits.contains(&src), &mut settings, &mut user_notes, &stamp);
+            });
         }
-        for k in 0..items.len() {
-            if items[k].source == UpdateSource::Scoop && !self.stopped(&mut items[k]) {
-                self.run_scoop(&mut items[k]);
-            }
-        }
-        let npm = tools::npm();
-        let node: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::Node).collect();
-        for k in node {
-            let args = vec!["install".to_string(), "-g".into(), format!("{}@{}", items[k].id, items[k].available)];
-            self.run_simple(&mut items[k], npm.as_deref(), &args, 15);
-            if items[k].status == ItemStatus::Done && items[k].output.iter().any(|l| contains_ic(l, "install-scripts")) {
-                items[k].result = Some("Updated. npm skipped a dependency's install script (its allowScripts setting); if the tool misbehaves, reinstall it with --allow-scripts.".into());
-                (self.changed)(&items[k]);
-            }
-        }
-        let py: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::Python).collect();
-        self.run_python(&mut items, &py, &stamp);
-        let rustup = tools::rustup();
-        let mut rust: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::Rust).collect();
-        rust.sort_by_key(|&k| if items[k].id == "rustup" { 0 } else { 1 });
-        for k in rust {
-            let args: Vec<String> = if items[k].id == "rustup" { vec!["self".into(), "update".into()] } else { vec!["update".into(), items[k].id.clone()] };
-            self.run_simple(&mut items[k], rustup.as_deref(), &args, 20);
-        }
-        let claude = tools::claude();
-        let claude_items: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::ClaudeCode).collect();
-        for k in claude_items {
-            self.run_simple(&mut items[k], claude.as_deref(), &["update".to_string()], 10);
-        }
+        self.settings = settings;
+        self.summary.notes.extend(admin_notes);
+        self.summary.notes.extend(user_notes);
+        let mut items: Vec<UpdateItem> = admin.into_iter().chain(user).collect();
+        items.sort_by_key(|i| order.iter().position(|k| *k == i.key()));
 
         let now = time::now();
         for i in items.iter_mut() {
@@ -170,32 +211,89 @@ impl<'a> UpdateRun<'a> {
         (items, std::mem::take(&mut self.summary))
     }
 
-    fn run_admin(&mut self, items: &mut [UpdateItem], admin: &[usize], stamp: &str) {
+    /// The admin helper's batch, then the apps it hands back to install as you. Returns notes for the summary.
+    fn admin_lane(&self, items: &mut [UpdateItem], stamp: &str, restore_point: bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.stop.requested() {
+            self.run_admin(items, stamp, restore_point, &mut notes);
+            for i in items.iter_mut() {
+                if i.retry_locally && i.source == UpdateSource::Apps && !self.stopped(i) {
+                    self.retry_locally(i);
+                }
+            }
+        }
+        self.say(ADMIN, "");
+        notes
+    }
+
+    /// The as-you tools whose source `take` accepts, in a fixed order: Scoop, npm, pip, rustup, Claude Code.
+    fn user_lane(&self, items: &mut [UpdateItem], take: &dyn Fn(UpdateSource) -> bool, settings: &mut Settings, notes: &mut Vec<String>, stamp: &str) {
+        if take(UpdateSource::Scoop) {
+            for i in items.iter_mut().filter(|i| i.source == UpdateSource::Scoop) {
+                if !self.stopped(i) {
+                    self.run_scoop(i);
+                }
+            }
+        }
+        if take(UpdateSource::Node) {
+            let npm = tools::npm();
+            for i in items.iter_mut().filter(|i| i.source == UpdateSource::Node) {
+                let args = vec!["install".to_string(), "-g".into(), format!("{}@{}", i.id, i.available)];
+                self.run_simple(i, npm.as_deref(), &args, 15);
+                if i.status == ItemStatus::Done && i.output.iter().any(|l| contains_ic(l, "install-scripts")) {
+                    i.result = Some("Updated. npm skipped a dependency's install script (its allowScripts setting); if the tool misbehaves, reinstall it with --allow-scripts.".into());
+                    (self.changed)(i);
+                }
+            }
+        }
+        if take(UpdateSource::Python) {
+            let py: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::Python).collect();
+            self.run_python(items, &py, stamp, settings, notes);
+        }
+        if take(UpdateSource::Rust) {
+            let rustup = tools::rustup();
+            let mut rust: Vec<usize> = (0..items.len()).filter(|&k| items[k].source == UpdateSource::Rust).collect();
+            rust.sort_by_key(|&k| if items[k].id == "rustup" { 0 } else { 1 });
+            for k in rust {
+                let args: Vec<String> = if items[k].id == "rustup" { vec!["self".into(), "update".into()] } else { vec!["update".into(), items[k].id.clone()] };
+                self.run_simple(&mut items[k], rustup.as_deref(), &args, 20);
+            }
+        }
+        if take(UpdateSource::ClaudeCode) {
+            let claude = tools::claude();
+            for i in items.iter_mut().filter(|i| i.source == UpdateSource::ClaudeCode) {
+                self.run_simple(i, claude.as_deref(), &["update".to_string()], 10);
+            }
+        }
+        self.say(USER, "");
+    }
+
+    fn run_admin(&self, items: &mut [UpdateItem], stamp: &str, restore_point: bool, notes: &mut Vec<String>) {
         let job = WorkerJob {
             stamp: stamp.to_string(),
-            items: admin.iter().map(|&k| JobItem::from(&items[k])).collect(),
+            items: items.iter().map(JobItem::from).collect(),
             path: Some(path_health::take()),
             progress_file: storage::jobs().join(format!("progress-{stamp}.jsonl")).to_string_lossy().into_owned(),
             log_file: self.summary.log_file.clone(),
             requesting_user_sid: tools::current_user_sid(),
-            restore_point: self.settings.restore_point,
+            restore_point,
             stop_file: self.stop.file.lock().unwrap().as_ref().map(|p| p.to_string_lossy().into_owned()),
         };
         let job_path = storage::jobs().join(format!("job-{stamp}.json"));
         let _ = std::fs::write(&job_path, serde_json::to_string(&job).unwrap_or_default());
 
-        (self.status)("Waiting for you to allow admin access…");
+        self.say(ADMIN, "Waiting for you to allow admin access…");
         let p = match worker::launch(&job_path) {
             Ok(p) => p,
             Err(e) => {
                 let declined = e == "declined";
-                for &k in admin {
-                    self.set(&mut items[k], ItemStatus::Skipped, Some(if declined { "Skipped: admin access was declined" } else { "Skipped: the admin helper didn't start" }));
+                for i in items.iter_mut() {
+                    self.set(i, ItemStatus::Skipped, Some(if declined { "Skipped: admin access was declined" } else { "Skipped: the admin helper didn't start" }));
                 }
                 if !declined {
                     storage::write_error(&format!("Admin helper didn't start: {e}"));
                 }
-                self.summary.notes.push(if declined {
+                notes.push(if declined {
                     "App, Chocolatey and Windows updates were skipped because admin access was declined.".into()
                 } else {
                     format!("App, Chocolatey and Windows updates were skipped because the admin helper didn't start: {e}")
@@ -204,7 +302,7 @@ impl<'a> UpdateRun<'a> {
             }
         };
 
-        (self.status)("Updating apps and Windows…");
+        self.say(ADMIN, "Updating apps…");
         let mut reader = ProgressReader::new(&job.progress_file);
         let mut finished = false;
         while !finished {
@@ -217,16 +315,16 @@ impl<'a> UpdateRun<'a> {
                 }
                 match (e.key.as_deref(), e.message.as_deref()) {
                     (Some("status"), Some(m)) => {
-                        (self.status)(m);
+                        self.say(ADMIN, m);
                         continue;
                     }
                     (Some("path-health" | "restore-point"), Some(m)) => {
-                        self.summary.notes.push(m.to_string());
+                        notes.push(m.to_string());
                         continue;
                     }
                     _ => {}
                 }
-                let Some(k) = admin.iter().copied().find(|&k| Some(items[k].key()) == e.key) else { continue };
+                let Some(k) = (0..items.len()).find(|&k| Some(items[k].key()) == e.key) else { continue };
                 let item = &mut items[k];
                 item.retry_locally = e.retry_locally;
                 item.reboot_needed |= e.reboot;
@@ -235,14 +333,14 @@ impl<'a> UpdateRun<'a> {
                 }
                 self.set(item, e.status, e.message.as_deref());
                 if e.status == ItemStatus::Running {
-                    (self.status)(&format!("Installing {}…", items[k].name));
+                    self.say(ADMIN, &format!("Installing {}…", items[k].name));
                 }
             }
             if exited && !finished {
                 // One last read for anything written just before it exited.
                 finished = true;
                 for e in reader.read_new() {
-                    if let Some(k) = admin.iter().copied().find(|&k| Some(items[k].key()) == e.key) {
+                    if let Some(k) = (0..items.len()).find(|&k| Some(items[k].key()) == e.key) {
                         items[k].retry_locally = e.retry_locally;
                         items[k].reboot_needed |= e.reboot;
                         if let Some(o) = e.output {
@@ -253,20 +351,20 @@ impl<'a> UpdateRun<'a> {
                 }
             }
         }
-        for &k in admin {
-            if matches!(items[k].status, ItemStatus::Queued | ItemStatus::Running) && !items[k].retry_locally {
-                self.set(&mut items[k], ItemStatus::Failed, Some("The admin helper stopped before finishing this one. The log has details."));
+        for i in items.iter_mut() {
+            if matches!(i.status, ItemStatus::Queued | ItemStatus::Running) && !i.retry_locally {
+                self.set(i, ItemStatus::Failed, Some("The admin helper stopped before finishing this one. The log has details."));
             }
         }
     }
 
     fn retry_locally(&self, item: &mut UpdateItem) {
         self.set(item, ItemStatus::Running, Some("Installing as you…"));
-        self.log(&format!("=== {} [{}] (as the user)", item.name, item.id));
+        self.say(ADMIN, &format!("Installing {} as you…", item.name));
         // The window itself may be elevated (a "run as administrator" setting on the exe), so this borrows
         // Explorer's token to really run as the user.
         let r = proc::run_as_user(&tools::winget(), &winget::upgrade_args(item, false), minutes(45));
-        self.log(&format!("{}exit {}", r.output, r.exit_code));
+        self.log_block(&format!("=== {} [{}] (as the user)", item.name, item.id), &r);
         keep(item, &r);
         let o = winget::classify(r.exit_code, &r.output, false);
         item.reboot_needed |= o == WingetOutcome::OkReboot;
@@ -284,10 +382,9 @@ impl<'a> UpdateRun<'a> {
             return;
         };
         self.set(item, ItemStatus::Running, Some("Installing…"));
-        (self.status)(&format!("Updating {}…", item.name));
-        self.log(&format!("=== {} (Scoop)", item.name));
+        self.say(USER, &format!("Updating {}…", item.name));
         let r = proc::powershell(&script, minutes(20), None);
-        self.log(&format!("{}exit {}", r.output, r.exit_code));
+        self.log_block(&format!("=== {} (Scoop)", item.name), &r);
         keep(item, &r);
         let msg = if r.ok() { "Updated".to_string() } else { format!("Didn't install: {}", r.last_line().unwrap_or_else(|| format!("exit {}", r.exit_code))) };
         self.set(item, if r.ok() { ItemStatus::Done } else { ItemStatus::Failed }, Some(&msg));
@@ -302,24 +399,22 @@ impl<'a> UpdateRun<'a> {
             return;
         };
         self.set(item, ItemStatus::Running, Some("Installing…"));
-        (self.status)(&format!("Updating {}…", item.name));
+        self.say(USER, &format!("Updating {}…", item.name));
         let file = std::path::Path::new(exe).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.log(&format!("=== {}: {file} {}", item.name, args.join(" ")));
         let r = proc::run_simple(exe, args, minutes(timeout_min));
-        self.log(&format!("{}exit {}", r.output, r.exit_code));
+        self.log_block(&format!("=== {}: {file} {}", item.name, args.join(" ")), &r);
         keep(item, &r);
         let msg = if r.ok() { "Updated".to_string() } else { format!("Didn't install: {}", r.last_line().unwrap_or_else(|| format!("exit {}", r.exit_code))) };
         self.set(item, if r.ok() { ItemStatus::Done } else { ItemStatus::Failed }, Some(&msg));
     }
 
     fn py(&self, py: &str, args: &[String], minutes_: u64) -> ProcResult {
-        self.log(&format!("=== python {}", args.join(" ")));
         let r = proc::run_simple(py, args, Duration::from_secs(minutes_ * 60));
-        self.log(&format!("{}exit {}", r.output, r.exit_code));
+        self.log_block(&format!("=== python {}", args.join(" ")), &r);
         r
     }
 
-    fn run_python(&mut self, items: &mut [UpdateItem], idx: &[usize], stamp: &str) {
+    fn run_python(&self, items: &mut [UpdateItem], idx: &[usize], stamp: &str, settings: &mut Settings, notes: &mut Vec<String>) {
         if idx.is_empty() {
             return;
         }
@@ -337,7 +432,7 @@ impl<'a> UpdateRun<'a> {
         };
 
         // Snapshot both locations so any package can go back exactly where it was.
-        (self.status)("Saving a snapshot of your Python packages…");
+        self.say(USER, "Saving a snapshot of your Python packages…");
         let snap_script = storage::root().join("snapshot.py");
         let _ = std::fs::write(&snap_script, super::dev::SNAPSHOT_SCRIPT);
         let mut before: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -345,15 +440,15 @@ impl<'a> UpdateRun<'a> {
             let user_file = storage::snapshots().join(format!("pip-{stamp}-user.txt"));
             let _ = std::fs::write(&user_file, user.join("\r\n"));
             let _ = std::fs::write(storage::snapshots().join(format!("pip-{stamp}-env.txt")), env.join("\r\n"));
-            self.settings.last_pip_snapshot = Some(user_file.to_string_lossy().into_owned());
-            self.settings.save();
+            settings.last_pip_snapshot = Some(user_file.to_string_lossy().into_owned());
+            settings.save();
             for line in env.iter().chain(user.iter()) {
                 before.extend(PythonSource::parse_freeze(line));
             }
         }
 
-        let baseline = self.settings.test_after_update.then(|| {
-            (self.status)("Testing your tools before updating…");
+        let baseline = settings.test_after_update.then(|| {
+            self.say(USER, "Testing your tools before updating…");
             let b = smoke::run(&py, None);
             self.log(&format!("=== baseline test\n{}", b.raw));
             b
@@ -375,7 +470,7 @@ impl<'a> UpdateRun<'a> {
             }
             let specs: Vec<String> = batch.iter().map(|&k| format!("{}=={}", items[k].id, items[k].available)).collect();
             // Look at the whole plan first: a dependency pulled along must not jump a major version or go backwards.
-            (self.status)("Checking what the Python update would change…");
+            self.say(USER, "Checking what the Python update would change…");
             let mut dry = pip_install(scope.as_deref(), true);
             dry.extend(["--dry-run", "--quiet", "--report", "-"].map(String::from));
             dry.extend(specs.iter().cloned());
@@ -387,11 +482,11 @@ impl<'a> UpdateRun<'a> {
                     for &k in batch {
                         self.set(&mut items[k], ItemStatus::Skipped, Some(&format!("Not installed: together these would also change {list}, which nobody picked (a major version or a downgrade).")));
                     }
-                    self.summary.notes.push(format!("Some Python updates were skipped because pip would also have changed {list}."));
+                    notes.push(format!("Some Python updates were skipped because pip would also have changed {list}."));
                     continue;
                 }
             }
-            (self.status)("Updating Python packages…");
+            self.say(USER, "Updating Python packages…");
             for &k in batch {
                 self.set(&mut items[k], ItemStatus::Running, Some("Installing…"));
             }
@@ -432,19 +527,19 @@ impl<'a> UpdateRun<'a> {
         }
         // Playwright needs a matching browser build, but only fetch one if this PC already used it.
         if changed.contains_key("playwright") && playwright_chromium_installed() {
-            (self.status)("Updating Playwright's browser…");
+            self.say(USER, "Updating Playwright's browser…");
             self.py(&py, &["-m", "playwright", "install", "chromium"].map(String::from), 15);
         }
-        if !self.settings.test_after_update || changed.is_empty() {
+        if !settings.test_after_update || changed.is_empty() {
             return;
         }
-        (self.status)("Testing your tools after updating…");
+        self.say(USER, "Testing your tools after updating…");
         let after = smoke::run(&py, None);
         self.log(&format!("=== test after updating\n{}", after.raw));
         let broke = smoke::new_failures(baseline.as_ref(), &after);
         if broke.is_empty() {
             let total = after.passed.len() + after.failed.len();
-            self.summary.notes.push(if after.ran && total > 0 {
+            notes.push(if after.ran && total > 0 {
                 format!("Your tools passed {} of {total} checks after the Python update.", after.passed.len())
             } else {
                 "No tool checks applied to this PC.".into()
@@ -455,7 +550,7 @@ impl<'a> UpdateRun<'a> {
         let broke_text = broke.join(", ");
         let majors: Vec<usize> = changed.values().copied().filter(|&k| items[k].is_major).collect();
         if !majors.is_empty() && majors.len() < changed.len() {
-            (self.status)("A check failed. Rolling back the major-version packages…");
+            self.say(USER, "A check failed. Rolling back the major-version packages…");
             self.roll_back(&py, items, &majors, &before);
             let retest = smoke::run(&py, None);
             if smoke::new_failures(baseline.as_ref(), &retest).is_empty() {
@@ -463,18 +558,18 @@ impl<'a> UpdateRun<'a> {
                 for &k in &majors {
                     self.set(&mut items[k], ItemStatus::Failed, Some(&format!("Rolled back: the {broke_text} check failed after this update")));
                 }
-                self.summary.notes.push(format!("The {broke_text} check failed after updating, so {} went back to the old version. Everything passes again.", names.join(", ")));
+                notes.push(format!("The {broke_text} check failed after updating, so {} went back to the old version. Everything passes again.", names.join(", ")));
                 return;
             }
         }
-        (self.status)("A check failed. Rolling back the Python update…");
+        self.say(USER, "A check failed. Rolling back the Python update…");
         let all: Vec<usize> = changed.values().copied().collect();
         self.roll_back(&py, items, &all, &before);
         for &k in &all {
             self.set(&mut items[k], ItemStatus::Failed, Some(&format!("Rolled back: the {broke_text} check failed after updating")));
         }
         let fin = smoke::run(&py, None);
-        self.summary.notes.push(if smoke::new_failures(baseline.as_ref(), &fin).is_empty() {
+        notes.push(if smoke::new_failures(baseline.as_ref(), &fin).is_empty() {
             format!("The {broke_text} check failed after the Python update, so it was rolled back. Everything passes again.")
         } else {
             format!("The {broke_text} check still fails after rolling back. Use \"Roll back the last Python update\" or check the log.")
@@ -524,4 +619,31 @@ pub fn restore_snapshot(user_snapshot: &str) -> ProcResult {
         }
     }
     last
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin(id: &str, source: UpdateSource) -> UpdateItem {
+        let mut i = UpdateItem::new(source, id, id);
+        i.needs_admin = true;
+        i
+    }
+
+    #[test]
+    fn tools_wait_only_for_what_they_need() {
+        let apps = [admin("Google.Chrome", UpdateSource::Apps), admin("Obsidian.Obsidian", UpdateSource::Apps)];
+        assert!(wait_for_admin(&apps, false).is_empty());
+        assert_eq!(wait_for_admin(&apps, true), HashSet::from([UpdateSource::Python]));
+        assert!(wait_for_admin(&[], true).is_empty());
+        let node = wait_for_admin(&[admin("OpenJS.NodeJS.LTS", UpdateSource::Apps)], false);
+        assert!(node.contains(&UpdateSource::Node) && node.contains(&UpdateSource::ClaudeCode) && !node.contains(&UpdateSource::Rust));
+        assert!(wait_for_admin(&[admin("Python.Python.3.14", UpdateSource::Apps)], false).contains(&UpdateSource::Python));
+        assert!(wait_for_admin(&[admin("Rustlang.Rustup", UpdateSource::Apps)], false).contains(&UpdateSource::Rust));
+        assert!(wait_for_admin(&[admin("git", UpdateSource::Chocolatey)], false).contains(&UpdateSource::Scoop));
+        assert!(wait_for_admin(&[admin("GitHub.cli", UpdateSource::Apps)], false).is_empty());
+        assert!(wait_for_admin(&[admin("RustDesk.RustDesk", UpdateSource::Apps)], false).is_empty());
+    }
 }

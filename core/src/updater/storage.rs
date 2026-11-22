@@ -115,10 +115,12 @@ pub fn new_run_log(stamp: &str) -> PathBuf {
 pub fn append(path: &std::path::Path, text: &str) {
     let _g = GATE.lock();
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(text.as_bytes());
+        // One write, so another process appending to the same file can't split the text from its line end.
+        let mut bytes = text.as_bytes().to_vec();
         if !text.ends_with('\n') {
-            let _ = f.write_all(b"\r\n");
+            bytes.extend_from_slice(b"\r\n");
         }
+        let _ = f.write_all(&bytes);
     }
 }
 

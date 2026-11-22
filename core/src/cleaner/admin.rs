@@ -23,6 +23,9 @@ pub struct AdminJob {
     /// The requesting user's runs.csv, so one log holds the whole clean.
     pub log_file: Option<String>,
     pub stop_file: Option<String>,
+    /// The window is cleaning at the same time and measures the drive around both, so this run logs its rows
+    /// without a TOTAL row and reports 0 freed.
+    pub unmeasured: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,12 +74,11 @@ pub fn run_file(job_path: &str) -> i32 {
 
 pub fn run(job: &AdminJob) -> AdminResult {
     let wanted: HashSet<&str> = job.rule_ids.iter().map(String::as_str).collect();
-    let mut rules: Vec<Rule> = rules::build().into_iter().filter(|r| r.needs_admin && wanted.contains(r.id.as_str())).collect();
+    let rules: Vec<Rule> = rules::build().into_iter().filter(|r| r.needs_admin && wanted.contains(r.id.as_str())).collect();
     let ctx = ScanContext::new(ProcessSnapshot::take());
     let guard = Guard::create_default();
-    for r in rules.iter_mut() {
-        engine::scan_rule(r, &ctx, &guard, true);
-    }
+    // Side by side: the driver list (DISM) and Delivery Optimization each take seconds on their own.
+    let mut rules = engine::scan_rules(rules, &ctx, &guard, true, &|_, _, _| {}, None);
     let mut result = AdminResult::default();
     if job.mode == "clean" {
         let stop = Cancel::new();
@@ -94,7 +96,8 @@ pub fn run(job: &AdminJob) -> AdminResult {
         });
         let progress_file = job.progress_file.clone();
         let progress = move |done: usize, total: usize, current: &str| crate::updater::storage::append(Path::new(&progress_file), &format!("{done}/{total}\t{current}"));
-        let cr = engine::clean(&mut rules, &progress, false, true, job.log_file.as_deref(), Some(&stop));
+        let clean = if job.unmeasured { engine::clean_unmeasured } else { engine::clean };
+        let cr = clean(&mut rules, &progress, false, true, job.log_file.as_deref(), Some(&stop));
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = watcher.join();
         result.freed = cr.freed;

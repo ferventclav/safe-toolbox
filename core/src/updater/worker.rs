@@ -168,16 +168,16 @@ pub fn run(job: &WorkerJob) {
         }
         let item = ji.to_item();
         emit(ProgressEvent::keyed(&ji.key, ItemStatus::Running, "Installing…"));
-        append(&log, &format!("=== {} [{}] (admin)", ji.name, ji.id));
+        // One write per item: the window's own tools log to the same file at the same time.
         let mut r = proc::run_simple(&winget_exe, winget::upgrade_args(&item, false), minutes(45));
-        append(&log, &format!("{}exit {}", r.output, r.exit_code));
+        let mut block = format!("=== {} [{}] (admin)\n{}exit {}", ji.name, ji.id, r.output, r.exit_code);
         let mut outcome = winget::classify(r.exit_code, &r.output, true);
         if outcome == WingetOutcome::RetryForce {
-            append(&log, "--- retrying with --force");
             r = proc::run_simple(&winget_exe, winget::upgrade_args(&item, true), minutes(45));
-            append(&log, &format!("{}exit {}", r.output, r.exit_code));
+            block += &format!("\n--- retrying with --force\n{}exit {}", r.output, r.exit_code);
             outcome = winget::classify(r.exit_code, &r.output, true);
         }
+        append(&log, &block);
         emit(match outcome {
             WingetOutcome::Ok => done(ji, "Updated", &r, false),
             WingetOutcome::OkReboot => done(ji, "Updated. Restart to finish.", &r, true),
@@ -207,9 +207,8 @@ pub fn run(job: &WorkerJob) {
             continue;
         };
         emit(ProgressEvent::keyed(&ji.key, ItemStatus::Running, "Installing…"));
-        append(&log, &format!("=== {} (Chocolatey, admin)", ji.name));
         let r = proc::run_simple(choco, ChocolateySource::upgrade_args(&ji.to_item()), minutes(45));
-        append(&log, &format!("{}exit {}", r.output, r.exit_code));
+        append(&log, &format!("=== {} (Chocolatey, admin)\n{}exit {}", ji.name, r.output, r.exit_code));
         // 1641 and 3010 are the standard "succeeded, restart needed" installer codes.
         emit(match r.exit_code {
             0 => done(ji, "Updated", &r, false),
