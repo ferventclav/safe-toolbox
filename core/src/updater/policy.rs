@@ -170,6 +170,21 @@ pub fn apply(item: &mut UpdateItem, ctx: &PolicyContext, claude_code_listed: boo
     item.selected = item.recommended;
 }
 
+/// winget pairs an installed app with a package partly by its name, so an app that took over an older app's name
+/// is offered that older app as an "update". Each case says how to tell the installed app apart.
+fn different_app(item: &UpdateItem) -> Option<String> {
+    let first = versions::parse(&item.current).and_then(|v| v.first().copied());
+    // Epic's new launcher (Preview since 14 Oct 2026) installs for one account as "Epic Games Launcher" and is
+    // numbered 0.x. Every version of winget's package is the old launcher, 1.3.x, a machine-wide MSI.
+    if eq_ic(&item.id, "EpicGames.EpicGamesLauncher") && first == Some(0) {
+        return Some(format!(
+            "You have Epic's new launcher (Preview), version {}. winget's Epic Games Launcher package is the old launcher, so installing {} would put the old launcher on this PC instead of updating the new one.",
+            item.current, item.available
+        ));
+    }
+    None
+}
+
 /// "21 Jun 2006"
 pub fn day(d: NaiveDate) -> String {
     d.format("%-d %b %Y").to_string()
@@ -222,6 +237,12 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
     }
     if item.source == UpdateSource::Node && claude_code_listed && eq_ic(&item.id, "@anthropic-ai/claude-code") {
         return r("Handled by Claude Code", "This is Claude Code, which updates in its own group, so it isn't installed twice.".into());
+    }
+    // 4b. winget matched a different app that carries the same name.
+    if item.source == UpdateSource::Apps {
+        if let Some(reason) = different_app(item) {
+            return r("Different app", reason);
+        }
     }
     // 5. Never go backwards.
     if versions::is_downgrade(&item.current, &item.available) {
@@ -300,4 +321,35 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, current: &str, available: &str) -> UpdateItem {
+        let mut i = UpdateItem::new(UpdateSource::Apps, id, id).versions(current, available);
+        i.is_major = versions::is_major_jump(current, available);
+        i.selectable = true;
+        i
+    }
+
+    #[test]
+    fn epics_new_launcher_is_not_offered_the_old_one() {
+        let ctx = PolicyContext::default();
+        let mut new = app("EpicGames.EpicGamesLauncher", "0.120.0", "1.3.210.0");
+        apply(&mut new, &ctx, false);
+        assert!(new.hidden && !new.selected);
+        assert_eq!(new.badge.as_deref(), Some("Different app"));
+        assert!(new.note.as_deref().unwrap_or_default().contains("version 0.120.0"));
+
+        // The old launcher still updates like any other app.
+        let mut old = app("EpicGames.EpicGamesLauncher", "1.3.200.0", "1.3.210.0");
+        apply(&mut old, &ctx, false);
+        assert!(!old.hidden && old.selected);
+        // Another app going from 0.x to 1.x is a normal major version.
+        let mut other = app("Some.App", "0.9.0", "1.0.0");
+        apply(&mut other, &ctx, false);
+        assert!(!other.hidden && other.badge.as_deref() == Some("Major"));
+    }
 }
