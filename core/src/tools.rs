@@ -166,26 +166,114 @@ pub fn can_write(dir: &Path) -> bool {
     }
 }
 
-/// The real python.exe (never the Microsoft Store stub), newest install first.
-pub fn python() -> Option<String> {
-    if let Some(p) = find("python.exe", true) {
-        return Some(p);
+/// One Python installation: never a virtual environment and never the Microsoft Store stub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonInstall {
+    pub exe: String,
+    /// "3.14", or empty when it can't be told.
+    pub version: String,
+    /// Packages installed for it: its own site-packages plus this user's site-packages for that version.
+    pub packages: usize,
+}
+
+/// "3.14" from an install folder name ("Python314", "Python313-32") or its DLL ("python314.dll").
+pub fn python_version_from_name(name: &str) -> Option<String> {
+    static RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)^python(\d)(\d+)(?:-32|-arm64)?(?:\.dll)?$").unwrap());
+    let c = RE.captures(name)?;
+    Some(format!("{}.{}", &c[1], &c[2]))
+}
+
+fn python_version_of(exe: &Path) -> Option<String> {
+    let dir = exe.parent()?;
+    if let Some(v) = dir.file_name().and_then(|n| python_version_from_name(&n.to_string_lossy())) {
+        return Some(v);
     }
-    let re = Regex::new(r"(?i)Python3(\d+)").unwrap();
-    let mut roots: Vec<(PathBuf, u32)> = Vec::new();
-    for parent in [PathBuf::from(r"C:\"), local_app_data().join(r"Programs\Python")] {
-        if let Ok(rd) = std::fs::read_dir(&parent) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if e.path().is_dir() && name.to_lowercase().starts_with("python3") {
-                    let minor = re.captures(&name).and_then(|c| c[1].parse().ok()).unwrap_or(0);
-                    roots.push((e.path(), minor));
-                }
-            }
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| python_version_from_name(&e.file_name().to_string_lossy()))
+}
+
+/// A virtual environment's python.exe: pyvenv.cfg sits beside it or one folder up (Scripts\python.exe).
+fn is_venv_python(exe: &Path) -> bool {
+    exe.ancestors().skip(1).take(2).any(|d| d.join("pyvenv.cfg").is_file())
+}
+
+fn count_dist_info(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter(|e| e.path().is_dir() && ends_ic(&e.file_name().to_string_lossy(), ".dist-info")).count())
+        .unwrap_or(0)
+}
+
+/// python.exe paths registered under PEP 514 (python.org and Chocolatey installers write these).
+fn registered_pythons() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (root, key) in [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Python\PythonCore"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Python\PythonCore"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Python\PythonCore"),
+    ] {
+        let Ok(core) = RegKey::predef(root).open_subkey(key) else { continue };
+        for tag in core.enum_keys().flatten() {
+            let Ok(ip) = core.open_subkey(format!(r"{tag}\InstallPath")) else { continue };
+            let exe = ip
+                .get_value::<String, _>("ExecutablePath")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| ip.get_value::<String, _>("").ok().filter(|s| !s.is_empty()).map(|d| Path::new(&d).join("python.exe")));
+            out.extend(exe);
         }
     }
-    roots.sort_by_key(|r| std::cmp::Reverse(r.1));
-    roots.into_iter().map(|(d, _)| d.join("python.exe")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+    out
+}
+
+/// Every Python on this PC, each once: what plain `python` runs first, then the folders the python.org and
+/// Chocolatey installers use, then the PEP 514 registry entries.
+pub fn pythons() -> Vec<PythonInstall> {
+    let mut exes: Vec<PathBuf> = Vec::new();
+    exes.extend(find("python.exe", true).map(PathBuf::from));
+    for parent in [PathBuf::from(format!("{}\\", system_drive())), local_app_data().join(r"Programs\Python")] {
+        if let Ok(rd) = std::fs::read_dir(&parent) {
+            let mut dirs: Vec<PathBuf> =
+                rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.file_name().is_some_and(|n| starts_ic(&n.to_string_lossy(), "python3"))).collect();
+            dirs.sort();
+            exes.extend(dirs.into_iter().map(|d| d.join("python.exe")));
+        }
+    }
+    exes.extend(registered_pythons());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for exe in exes {
+        if !exe.is_file() || is_venv_python(&exe) || !seen.insert(fold(&exe.to_string_lossy())) {
+            continue;
+        }
+        let version = python_version_of(&exe).unwrap_or_default();
+        let own = exe.parent().map(|d| count_dist_info(&d.join(r"Lib\site-packages"))).unwrap_or(0);
+        let user = if version.is_empty() {
+            0
+        } else {
+            count_dist_info(&app_data().join(format!(r"Python\Python{}\site-packages", version.replace('.', ""))))
+        };
+        out.push(PythonInstall { exe: exe.to_string_lossy().into_owned(), version, packages: own + user });
+    }
+    out
+}
+
+/// The Python your packages live in: of every install, the one with the most packages; on a tie, the one plain
+/// `python` runs. Plain `python` alone is not enough: Chocolatey installed Python 3.15 beside 3.14 on 4 Nov 2026
+/// and put it first on PATH, while every package stayed with 3.14, so checks looked at an empty Python.
+pub fn main_python(list: &[PythonInstall]) -> Option<&PythonInstall> {
+    let most = list.iter().map(|p| p.packages).max()?;
+    list.iter().find(|p| p.packages == most)
+}
+
+/// python.exe of the main Python (see main_python).
+pub fn python() -> Option<String> {
+    main_python(&pythons()).map(|p| p.exe.clone())
+}
+
+/// What plain `python` runs, skipping the Microsoft Store stub.
+pub fn python_on_path() -> Option<String> {
+    find("python.exe", true)
 }
 
 /// Lower-case, for comparing paths and ids the way Windows does.
@@ -258,5 +346,45 @@ pub fn current_user_sid() -> Option<String> {
         let out = s.to_string().ok();
         let _ = LocalFree(Some(HLOCAL(s.0 as *mut _)));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn py(exe: &str, version: &str, packages: usize) -> PythonInstall {
+        PythonInstall { exe: exe.into(), version: version.into(), packages }
+    }
+
+    #[test]
+    fn python_versions_from_folder_and_dll_names() {
+        assert_eq!(python_version_from_name("Python314").as_deref(), Some("3.14"));
+        assert_eq!(python_version_from_name("python315.dll").as_deref(), Some("3.15"));
+        assert_eq!(python_version_from_name("Python313-32").as_deref(), Some("3.13"));
+        assert_eq!(python_version_from_name("python3.dll"), None);
+        assert_eq!(python_version_from_name("Python314-backup"), None);
+    }
+
+    #[test]
+    fn main_python_is_where_the_packages_are() {
+        // 6 Dec 2026: plain python ran an empty 3.15 while 104 packages sat in 3.14.
+        let list = [py(r"C:\Python315\python.exe", "3.15", 2), py(r"C:\Python314\python.exe", "3.14", 104)];
+        assert_eq!(main_python(&list).unwrap().version, "3.14");
+        // On a tie the first in the list wins, and the list starts with what plain python runs.
+        let tie = [py(r"C:\A\python.exe", "3.13", 5), py(r"C:\B\python.exe", "3.14", 5)];
+        assert_eq!(main_python(&tie).unwrap().exe, r"C:\A\python.exe");
+        assert!(main_python(&[]).is_none());
+    }
+
+    #[test]
+    fn venv_pythons_are_not_installs() {
+        let tmp = std::env::temp_dir().join(format!("st-venv-{}", std::process::id()));
+        let scripts = tmp.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(tmp.join("pyvenv.cfg"), r"home = C:\Python314").unwrap();
+        assert!(is_venv_python(&scripts.join("python.exe")));
+        assert!(!is_venv_python(Path::new(r"C:\Python314\python.exe")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

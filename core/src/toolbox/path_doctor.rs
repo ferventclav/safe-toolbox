@@ -28,6 +28,8 @@ pub enum PathProblem {
     Duplicate,
     Empty,
     NotAFolder,
+    /// A Python's folder still on PATH after that Python was uninstalled (see python_left_behind).
+    LeftBehind,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,10 +69,26 @@ pub fn raw_path(scope: PathScope) -> String {
 
 /// Both PATHs in the order Windows joins them (machine first, then user), each entry judged.
 pub fn analyze_system() -> Vec<PathEntry> {
-    analyze(&raw_path(PathScope::Machine), &raw_path(PathScope::User), &|d| Path::new(d).is_dir(), &|f| Path::new(f).is_file())
+    analyze(&raw_path(PathScope::Machine), &raw_path(PathScope::User), &|d| Path::new(d).is_dir(), &|f| Path::new(f).is_file(), &python_left_behind)
 }
 
-pub fn analyze(machine: &str, user: &str, dir_exists: &dyn Fn(&str) -> bool, file_exists: &dyn Fn(&str) -> bool) -> Vec<PathEntry> {
+/// A folder an uninstalled Python left on PATH: its install folder or its Scripts folder still exists (pip and
+/// other packages' files are never removed by the uninstaller), but python.exe is gone, so the pip.exe there fails
+/// and, being early in PATH, hides the working pip. Python 3.15's uninstall left both on 6 Dec 2026.
+pub fn python_left_behind(dir: &str) -> bool {
+    let p = Path::new(dir);
+    let in_scripts = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Scripts"));
+    let Some(root) = (if in_scripts { p.parent() } else { Some(p) }) else { return false };
+    let named_python = root.file_name().is_some_and(|n| crate::tools::starts_ic(&n.to_string_lossy(), "python"));
+    // A virtual environment keeps python.exe in Scripts and has pyvenv.cfg; that is not a removed install.
+    named_python
+        && root.join("Lib").is_dir()
+        && !root.join("python.exe").is_file()
+        && !p.join("python.exe").is_file()
+        && !root.join("pyvenv.cfg").is_file()
+}
+
+pub fn analyze(machine: &str, user: &str, dir_exists: &dyn Fn(&str) -> bool, file_exists: &dyn Fn(&str) -> bool, left_behind: &dyn Fn(&str) -> bool) -> Vec<PathEntry> {
     let mut list = Vec::new();
     let mut seen: HashMap<String, String> = HashMap::new();
     for (scope, raw) in [(PathScope::Machine, machine), (PathScope::User, user)] {
@@ -89,6 +107,7 @@ pub fn analyze(machine: &str, user: &str, dir_exists: &dyn Fn(&str) -> bool, fil
             let (problem, dup) = match seen.get(&key) {
                 Some(first) => (PathProblem::Duplicate, Some(first.clone())),
                 None if !dir_exists(&expanded) => (if file_exists(&expanded) { PathProblem::NotAFolder } else { PathProblem::Missing }, None),
+                None if left_behind(&expanded) => (PathProblem::LeftBehind, None),
                 None => (PathProblem::None, None),
             };
             seen.entry(key).or_insert_with(|| format!("{} PATH entry {}", if scope == PathScope::Machine { "system" } else { "user" }, i + 1));
@@ -211,6 +230,39 @@ pub fn broken_winget_links() -> Vec<BrokenLink> {
         .collect()
 }
 
+/// Plain `python` runs one Python while your packages live in another.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PythonMismatch {
+    pub runs: String,
+    pub runs_version: String,
+    pub runs_packages: usize,
+    pub main: String,
+    pub main_version: String,
+    pub main_packages: usize,
+}
+
+/// Some when plain `python` is not the Python your packages live in (the empty Python 3.15 of 4 Nov 2026).
+pub fn python_mismatch() -> Option<PythonMismatch> {
+    mismatch_of(&crate::tools::pythons(), &crate::tools::python_on_path()?)
+}
+
+pub fn mismatch_of(all: &[crate::tools::PythonInstall], on_path: &str) -> Option<PythonMismatch> {
+    let main = crate::tools::main_python(all)?;
+    if main.exe.eq_ignore_ascii_case(on_path) {
+        return None;
+    }
+    let runs = all.iter().find(|p| p.exe.eq_ignore_ascii_case(on_path));
+    Some(PythonMismatch {
+        runs: on_path.to_string(),
+        runs_version: runs.map(|r| r.version.clone()).unwrap_or_default(),
+        runs_packages: runs.map_or(0, |r| r.packages),
+        main: main.exe.clone(),
+        main_version: main.version.clone(),
+        main_packages: main.packages,
+    })
+}
+
 /// Whether a path is the Windows Store "python" alias, which opens the Store instead of running Python.
 pub fn is_store_alias(path: &str) -> bool {
     crate::tools::contains_ic(path, r"\Microsoft\WindowsApps\")
@@ -222,7 +274,49 @@ mod tests {
 
     fn run(machine: &str, user: &str) -> Vec<PathEntry> {
         let dirs = [r"C:\Windows", r"C:\Tools", r"C:\Users\x\bin"];
-        analyze(machine, user, &|d| dirs.iter().any(|x| x.eq_ignore_ascii_case(d.trim_end_matches('\\'))), &|f| f.to_lowercase().ends_with(".exe"))
+        analyze(machine, user, &|d| dirs.iter().any(|x| x.eq_ignore_ascii_case(d.trim_end_matches('\\'))), &|f| f.to_lowercase().ends_with(".exe"), &|_| false)
+    }
+
+    #[test]
+    fn finds_folders_an_uninstalled_python_left_on_path() {
+        let tmp = std::env::temp_dir().join(format!("st-leftpy-{}", std::process::id()));
+        // What Python 3.15's uninstall left: Lib and Scripts\pip.exe, no python.exe.
+        let gone = tmp.join("Python315");
+        std::fs::create_dir_all(gone.join(r"Lib\site-packages")).unwrap();
+        std::fs::create_dir_all(gone.join("Scripts")).unwrap();
+        std::fs::write(gone.join(r"Scripts\pip.exe"), b"x").unwrap();
+        // A working install and a virtual environment are fine.
+        let live = tmp.join("Python314");
+        std::fs::create_dir_all(live.join("Lib")).unwrap();
+        std::fs::create_dir_all(live.join("Scripts")).unwrap();
+        std::fs::write(live.join("python.exe"), b"x").unwrap();
+        let venv = tmp.join("python-env");
+        std::fs::create_dir_all(venv.join("Lib")).unwrap();
+        std::fs::create_dir_all(venv.join("Scripts")).unwrap();
+        std::fs::write(venv.join(r"Scripts\python.exe"), b"x").unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), b"home = x").unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert!(python_left_behind(&s(&gone)));
+        assert!(python_left_behind(&s(&gone.join("Scripts"))));
+        assert!(!python_left_behind(&s(&live)));
+        assert!(!python_left_behind(&s(&live.join("Scripts"))));
+        assert!(!python_left_behind(&s(&venv.join("Scripts"))));
+        assert!(!python_left_behind(r"C:\Windows"));
+        // Judged as a problem, and so removed by Fix system PATH like a missing folder.
+        let machine = format!("{};{};{}", s(&gone.join("Scripts")), s(&gone), s(&live));
+        let e = analyze(&machine, "", &|d| Path::new(d).is_dir(), &|f| Path::new(f).is_file(), &python_left_behind);
+        assert_eq!(e.iter().filter(|x| x.problem == PathProblem::LeftBehind).count(), 2);
+        assert_eq!(cleaned_for(&machine, &e, PathScope::Machine), s(&live));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn notices_when_plain_python_is_not_where_the_packages_are() {
+        let p = |exe: &str, v: &str, n| crate::tools::PythonInstall { exe: exe.into(), version: v.into(), packages: n };
+        let all = [p(r"C:\Python315\python.exe", "3.15", 2), p(r"C:\Python314\python.exe", "3.14", 104)];
+        let m = mismatch_of(&all, r"C:\Python315\python.exe").unwrap();
+        assert_eq!((m.runs_version.as_str(), m.runs_packages, m.main_version.as_str(), m.main_packages), ("3.15", 2, "3.14", 104));
+        assert!(mismatch_of(&all, r"c:\python314\PYTHON.EXE").is_none());
     }
 
     #[test]

@@ -444,32 +444,63 @@ impl<'a> UpdateRun<'a> {
             }
             return;
         }
-        let Some(py) = tools::python() else {
-            for &k in idx {
-                self.set(&mut items[k], ItemStatus::Failed, Some("Python was not found"));
+        // Each Python gets its own snapshot, plan check and rollback, so a second Python's packages never mix with
+        // the main one's.
+        let main = tools::python();
+        let mut by_python: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+        for &k in idx {
+            match by_python.iter_mut().find(|(p, _)| *p == items[k].python) {
+                Some((_, v)) => v.push(k),
+                None => by_python.push((items[k].python.clone(), vec![k])),
             }
-            return;
+        }
+        for (python, batch) in by_python {
+            let tag = if python.is_some() { batch.first().and_then(|&k| items[k].python_version.clone()) } else { None };
+            let Some(py) = python.or_else(|| main.clone()) else {
+                for &k in &batch {
+                    self.set(&mut items[k], ItemStatus::Failed, Some("Python was not found"));
+                }
+                continue;
+            };
+            self.run_python_on(&py, tag.as_deref(), items, &batch, stamp, settings, notes);
+        }
+    }
+
+    /// Updates one Python's packages. `tag` ("3.15") marks a Python other than the main one: its snapshot files
+    /// get their own names, it never becomes the "last snapshot" that Roll back restores, and the tool tests are
+    /// skipped, since they test the main Python's tools.
+    #[allow(clippy::too_many_arguments)]
+    fn run_python_on(&self, py: &str, tag: Option<&str>, items: &mut [UpdateItem], idx: &[usize], stamp: &str, settings: &mut Settings, notes: &mut Vec<String>) {
+        let file_stamp = match tag {
+            Some(t) => format!("{stamp}-py{t}"),
+            None => stamp.to_string(),
         };
+        let test = settings.test_after_update && tag.is_none();
 
         // Snapshot both locations so any package can go back exactly where it was.
-        self.say(USER, "Saving a snapshot of your Python packages…");
+        self.say(USER, &match tag {
+            Some(t) => format!("Saving a snapshot of your Python {t} packages…"),
+            None => "Saving a snapshot of your Python packages…".to_string(),
+        });
         let snap_script = storage::root().join("snapshot.py");
         let _ = std::fs::write(&snap_script, super::dev::SNAPSHOT_SCRIPT);
         let mut before: BTreeMap<String, (String, String)> = BTreeMap::new();
-        if let Some((user, env)) = PythonSource::parse_snapshot(&self.py(&py, &[snap_script.to_string_lossy().into_owned()], 3).output) {
-            let user_file = storage::snapshots().join(format!("pip-{stamp}-user.txt"));
+        if let Some((user, env)) = PythonSource::parse_snapshot(&self.py(py, &[snap_script.to_string_lossy().into_owned()], 3).output) {
+            let user_file = storage::snapshots().join(format!("pip-{file_stamp}-user.txt"));
             let _ = std::fs::write(&user_file, user.join("\r\n"));
-            let _ = std::fs::write(storage::snapshots().join(format!("pip-{stamp}-env.txt")), env.join("\r\n"));
-            settings.last_pip_snapshot = Some(user_file.to_string_lossy().into_owned());
-            settings.save();
+            let _ = std::fs::write(storage::snapshots().join(format!("pip-{file_stamp}-env.txt")), env.join("\r\n"));
+            if tag.is_none() {
+                settings.last_pip_snapshot = Some(user_file.to_string_lossy().into_owned());
+                settings.save();
+            }
             for line in env.iter().chain(user.iter()) {
                 before.extend(PythonSource::parse_freeze(line));
             }
         }
 
-        let baseline = settings.test_after_update.then(|| {
+        let baseline = test.then(|| {
             self.say(USER, "Testing your tools before updating…");
-            let b = smoke::run(&py, None);
+            let b = smoke::run(py, None);
             self.log(&format!("=== baseline test\n{}", b.raw));
             b
         });
@@ -494,7 +525,7 @@ impl<'a> UpdateRun<'a> {
             let mut dry = pip_install(scope.as_deref(), true);
             dry.extend(["--dry-run", "--quiet", "--report", "-"].map(String::from));
             dry.extend(specs.iter().cloned());
-            if let Some(planned) = PythonSource::parse_plan(&self.py(&py, &dry, 10).output) {
+            if let Some(planned) = PythonSource::parse_plan(&self.py(py, &dry, 10).output) {
                 let picked: HashSet<String> = batch.iter().map(|&k| normalize(&items[k].id)).collect();
                 let risky = PythonSource::risky_plan_changes(&planned, &picked, &before);
                 if !risky.is_empty() {
@@ -512,7 +543,7 @@ impl<'a> UpdateRun<'a> {
             }
             let mut args = pip_install(scope.as_deref(), true);
             args.extend(specs.iter().cloned());
-            if self.py(&py, &args, 40).ok() {
+            if self.py(py, &args, 40).ok() {
                 for &k in batch {
                     self.set(&mut items[k], ItemStatus::Done, Some("Updated"));
                 }
@@ -521,7 +552,7 @@ impl<'a> UpdateRun<'a> {
                 for &k in batch {
                     let mut one = pip_install(scope.as_deref(), true);
                     one.push(format!("{}=={}", items[k].id, items[k].available));
-                    let r = self.py(&py, &one, 20);
+                    let r = self.py(py, &one, 20);
                     keep(&mut items[k], &r);
                     let msg = if r.ok() { "Updated".to_string() } else { format!("Didn't install: {}", r.last_line().unwrap_or_default()) };
                     self.set(&mut items[k], if r.ok() { ItemStatus::Done } else { ItemStatus::Failed }, Some(&msg));
@@ -534,13 +565,13 @@ impl<'a> UpdateRun<'a> {
             return;
         }
         // If an update broke another package's version rule, put that package back.
-        let check = self.py(&py, &["-m", "pip", "check", "--disable-pip-version-check"].map(String::from), 3);
+        let check = self.py(py, &["-m", "pip", "check", "--disable-pip-version-check"].map(String::from), 3);
         for c in PythonSource::parse_pip_check(&check.output) {
             let key = normalize(&c.have);
             if let (Some(&k), Some((old_name, old_version))) = (changed.get(&key), before.get(&key)) {
                 let mut args = pip_install(items[k].scope.as_deref(), false);
                 args.push(format!("{old_name}=={old_version}"));
-                self.py(&py, &args, 10);
+                self.py(py, &args, 10);
                 self.set(&mut items[k], ItemStatus::Skipped, Some(&format!("Kept at {old_version}: {} needs {}", c.package, c.requirement)));
                 changed.remove(&key);
             }
@@ -548,13 +579,13 @@ impl<'a> UpdateRun<'a> {
         // Playwright needs a matching browser build, but only fetch one if this PC already used it.
         if changed.contains_key("playwright") && playwright_chromium_installed() {
             self.say(USER, "Updating Playwright's browser…");
-            self.py(&py, &["-m", "playwright", "install", "chromium"].map(String::from), 15);
+            self.py(py, &["-m", "playwright", "install", "chromium"].map(String::from), 15);
         }
-        if !settings.test_after_update || changed.is_empty() {
+        if !test || changed.is_empty() {
             return;
         }
         self.say(USER, "Testing your tools after updating…");
-        let after = smoke::run(&py, None);
+        let after = smoke::run(py, None);
         self.log(&format!("=== test after updating\n{}", after.raw));
         let broke = smoke::new_failures(baseline.as_ref(), &after);
         if broke.is_empty() {
@@ -571,8 +602,8 @@ impl<'a> UpdateRun<'a> {
         let majors: Vec<usize> = changed.values().copied().filter(|&k| items[k].is_major).collect();
         if !majors.is_empty() && majors.len() < changed.len() {
             self.say(USER, "A check failed. Rolling back the major-version packages…");
-            self.roll_back(&py, items, &majors, &before);
-            let retest = smoke::run(&py, None);
+            self.roll_back(py, items, &majors, &before);
+            let retest = smoke::run(py, None);
             if smoke::new_failures(baseline.as_ref(), &retest).is_empty() {
                 let names: Vec<String> = majors.iter().map(|&k| items[k].name.clone()).collect();
                 for &k in &majors {
@@ -584,11 +615,11 @@ impl<'a> UpdateRun<'a> {
         }
         self.say(USER, "A check failed. Rolling back the Python update…");
         let all: Vec<usize> = changed.values().copied().collect();
-        self.roll_back(&py, items, &all, &before);
+        self.roll_back(py, items, &all, &before);
         for &k in &all {
             self.set(&mut items[k], ItemStatus::Failed, Some(&format!("Rolled back: the {broke_text} check failed after updating")));
         }
-        let fin = smoke::run(&py, None);
+        let fin = smoke::run(py, None);
         notes.push(if smoke::new_failures(baseline.as_ref(), &fin).is_empty() {
             format!("The {broke_text} check failed after the Python update, so it was rolled back. Everything passes again.")
         } else {

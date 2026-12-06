@@ -97,6 +97,30 @@ pub fn is_runtime(i: &UpdateItem) -> bool {
     matches!(i.source, UpdateSource::Apps | UpdateSource::Chocolatey | UpdateSource::Scoop) && is_runtime_name(&i.id, &i.name)
 }
 
+/// A Python install moving to a new 3.x feature version (3.14 to 3.15). Installers put the new version beside the
+/// old one instead of over it, and it becomes what plain `python` and `pip` run, while every package stays with the
+/// old one. Version numbers call this a minor step, so nothing else stopped it: Chocolatey's "python" package did
+/// exactly this on 4 Nov 2026 and left this PC running an empty Python 3.15. The launcher and the install manager
+/// carry Python-like version numbers but run any Python, so they are not counted.
+pub fn is_python_feature_jump(i: &UpdateItem) -> bool {
+    if !is_runtime(i) {
+        return false;
+    }
+    let (id, name) = (squash(&i.id), squash(&i.name));
+    if !(id.contains("python") || name.contains("python")) || ["launcher", "installmanager", "pymanager"].iter().any(|w| id.contains(w) || name.contains(w)) {
+        return false;
+    }
+    match (versions::parse(&i.current), versions::parse(&i.available)) {
+        (Some(a), Some(b)) if a.len() >= 2 && b.len() >= 2 => (a[0], a[1]) != (b[0], b[1]),
+        _ => false,
+    }
+}
+
+/// "3.14" from "3.14.10".
+fn feature_version(v: &str) -> String {
+    versions::parse(v).map(|p| p.iter().take(2).map(i64::to_string).collect::<Vec<_>>().join(".")).unwrap_or_else(|| v.to_string())
+}
+
 /// Applies the rules to every item; some rules look across groups (Chocolatey owning a winget app).
 pub fn apply_all(items: &mut [UpdateItem], ctx: &PolicyContext) {
     let claude_listed = items.iter().any(|i| i.source == UpdateSource::ClaudeCode);
@@ -130,6 +154,16 @@ pub fn apply(item: &mut UpdateItem, ctx: &PolicyContext, claude_code_listed: boo
         tick = !ctx.include_majors;
         item.badge = Some("Same family".into());
         item.note = Some(format!("The newest {} release, listed instead of the new major version.", versions::family(&item.current)));
+    } else if is_python_feature_jump(item) {
+        // Listed only because Include major versions is on; never picked for you.
+        tick = false;
+        item.badge = Some("New Python version".into());
+        item.note = Some(format!(
+            "Python {} installs beside Python {} and takes over plain python and pip, but your packages stay with {}. Install it only when you mean to move them.",
+            feature_version(&item.available),
+            feature_version(&item.current),
+            feature_version(&item.current)
+        ));
     } else if item.is_major {
         item.badge = Some("Major".into());
         item.note = Some(if matches!(item.source, UpdateSource::Python | UpdateSource::Node) || is_runtime(item) {
@@ -254,7 +288,7 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
     if !item.blockers.is_empty() {
         return r(
             "Would break another package",
-            format!("{}. Updating it would break that package, so it waits until that package allows the new version.", item.blockers.join("; ")),
+            format!("{}. Updating it would break that package, so it waits until that package works with the new version.", item.blockers.join("; ")),
         );
     }
     // 8. Windows Update: optional extras, and drivers that aren't clearly newer than the one on the device.
@@ -301,6 +335,16 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
                 return r("Optional", "Windows marks this driver optional, so Settings lists it only under Windows Update, Advanced options, Optional updates. Install it from there if this device has a problem.".into());
             }
         }
+    }
+    // 8b. A new Python feature version installs beside the old one and takes plain `python` away from your packages.
+    if is_python_feature_jump(item) && !ctx.include_majors {
+        let (old, new) = (feature_version(&item.current), feature_version(&item.available));
+        return r(
+            "New Python version",
+            format!(
+                "Python {new} would install beside Python {old}, not over it, and plain python and pip would then run {new}. Your packages stay with {old}, so scripts and tools that run python would stop finding them until each one is reinstalled for {new}. Install it on purpose when you are ready to move.{MAJORS_HINT}"
+            ),
+        );
     }
     // 9. Major versions of libraries and runtimes wait for your OK.
     if item.is_major && !ctx.include_majors {
@@ -349,5 +393,52 @@ mod tests {
         let mut other = app("Some.App", "0.9.0", "1.0.0");
         apply(&mut other, &ctx, false);
         assert!(!other.hidden && other.badge.as_deref() == Some("Major"));
+    }
+
+    #[test]
+    fn a_new_python_version_is_never_picked_for_you() {
+        let choco = |id: &str, cur: &str, new: &str| {
+            let mut i = UpdateItem::new(UpdateSource::Chocolatey, id, id).versions(cur, new);
+            i.is_major = versions::is_major_jump(cur, new);
+            i.selectable = true;
+            i
+        };
+        // 4 Nov 2026: Chocolatey's python package moved this PC from 3.14.10 to 3.15.2.
+        let mut py = choco("python", "3.14.10", "3.15.2");
+        apply(&mut py, &PolicyContext::default(), false);
+        assert!(py.hidden && !py.selected);
+        assert_eq!(py.badge.as_deref(), Some("New Python version"));
+        assert!(py.note.as_deref().unwrap_or_default().contains("Python 3.15 would install beside Python 3.14"));
+        // With Include major versions on it is listed, but never ticked.
+        let majors = PolicyContext { include_majors: true, ..Default::default() };
+        let mut py3 = choco("python3", "3.14.10", "3.15.2");
+        apply(&mut py3, &majors, false);
+        assert!(!py3.hidden && !py3.selected && !py3.recommended);
+        assert_eq!(py3.badge.as_deref(), Some("New Python version"));
+        // A patch inside 3.14 is routine, and the launcher runs any Python, so neither is held back.
+        let mut patch = choco("python314", "3.14.10", "3.14.11");
+        apply(&mut patch, &PolicyContext::default(), false);
+        assert!(!patch.hidden && patch.selected);
+        let mut launcher = app("Python.Launcher", "3.14.6", "3.15.2");
+        apply(&mut launcher, &PolicyContext::default(), false);
+        assert!(!launcher.hidden && launcher.selected);
+        // pip libraries with "python" in their name are not Pythons.
+        let mut lib = UpdateItem::new(UpdateSource::Python, "python-docx", "python-docx").versions("1.2.0", "1.3.0");
+        lib.selectable = true;
+        apply(&mut lib, &PolicyContext::default(), false);
+        assert!(!lib.hidden && lib.selected);
+    }
+
+    #[test]
+    fn a_known_break_waits_even_with_major_versions_on() {
+        // faster-whisper 1.2.1 asks only for av>=11, so the blocker comes from the pip helper's known breaks.
+        let mut av = UpdateItem::new(UpdateSource::Python, "av", "av").versions("18.0.0", "19.0.2");
+        av.is_major = true;
+        av.selectable = true;
+        av.blockers = vec!["faster-whisper 1.2.1 still passes metadata_errors to av.open(), which av 19 removed".into()];
+        apply(&mut av, &PolicyContext { include_majors: true, ..Default::default() }, false);
+        assert!(av.hidden && !av.selected);
+        assert_eq!(av.badge.as_deref(), Some("Would break another package"));
+        assert!(av.note.as_deref().unwrap_or_default().starts_with("faster-whisper 1.2.1"));
     }
 }

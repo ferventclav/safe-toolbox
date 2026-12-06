@@ -350,6 +350,7 @@ pub async fn path_state() -> Result<Value, String> {
             .collect();
         json!({
             "entries": entries, "commands": commands, "broken": path_doctor::broken_winget_links(),
+            "python": path_doctor::python_mismatch(),
             "backup": path_doctor::latest_backup().map(|b| Path::new(&b).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(b)),
         })
     })

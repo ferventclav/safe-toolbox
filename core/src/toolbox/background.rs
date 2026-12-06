@@ -19,6 +19,9 @@ pub struct UpdateFinding {
     pub name: String,
     pub current: String,
     pub available: String,
+    /// Why it was left out, for the items in left_out_items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -36,6 +39,8 @@ pub struct CheckSummary {
     pub updates_checked: bool,
     pub updates: Vec<UpdateFinding>,
     pub left_out: usize,
+    /// What was left out and why, so `--check --json` explains the count.
+    pub left_out_items: Vec<UpdateFinding>,
     pub failed_sources: Vec<String>,
     pub cleanup_checked: bool,
     pub cleanable: u64,
@@ -115,9 +120,24 @@ fn check_updates(summary: &mut CheckSummary, cancel: &Cancel) {
             name: i.display_name(),
             current: i.current.clone(),
             available: i.target_version.clone().unwrap_or_else(|| i.available.clone()),
+            reason: None,
         })
         .collect();
     summary.left_out = items.iter().filter(|i| i.hidden).count();
+    summary.left_out_items = items
+        .iter()
+        .filter(|i| i.hidden)
+        .map(|i| UpdateFinding {
+            source: i.source.title().into(),
+            name: i.display_name(),
+            current: i.current.clone(),
+            available: i.available.clone(),
+            reason: Some(match (&i.badge, &i.note) {
+                (Some(b), Some(n)) => format!("{b}: {n}"),
+                (b, n) => b.clone().or_else(|| n.clone()).unwrap_or_default(),
+            }),
+        })
+        .collect();
     summary.failed_sources = results.iter().filter(|r| r.failed).filter_map(|r| r.source.map(|s| s.title().to_string())).collect();
     settings.last_checked = Some(now());
     settings.save();

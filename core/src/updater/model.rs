@@ -156,6 +156,13 @@ pub struct UpdateItem {
     /// pip: "user" for the user site, "env" for the interpreter's own site-packages.
     #[serde(default)]
     pub scope: Option<String>,
+    /// pip: the python.exe the package belongs to. None means the main Python (the one your packages live in).
+    #[serde(default)]
+    pub python: Option<String>,
+    /// pip: the version ("3.15") of a Python other than the main one. It keeps that Python's items apart from the
+    /// main one's, so ticking, hiding or skipping one never touches the other.
+    #[serde(default)]
+    pub python_version: Option<String>,
     /// Other installed packages whose version rules exclude the newest version.
     #[serde(default)]
     pub blockers: Vec<String>,
@@ -213,6 +220,8 @@ impl UpdateItem {
             optional: false,
             detail: None,
             scope: None,
+            python: None,
+            python_version: None,
             blockers: Vec::new(),
             unsafe_reason: None,
             recommended: false,
@@ -252,15 +261,24 @@ impl UpdateItem {
     }
 
     pub fn key(&self) -> String {
-        match &self.target_version {
+        let base = match &self.target_version {
             None => format!("{}|{}", self.source, self.id),
             Some(t) => format!("{}|{}|{}", self.source, self.id, t),
-        }
+        };
+        self.with_python(base)
     }
 
     /// What "Don't show this update" remembers: the package, not the version.
     pub fn ignore_key(&self) -> String {
-        format!("{}|{}", self.source, self.id)
+        self.with_python(format!("{}|{}", self.source, self.id))
+    }
+
+    /// Keys of packages in a second Python end in "@py3.15"; the main Python's keys stay as they always were.
+    fn with_python(&self, base: String) -> String {
+        match &self.python_version {
+            Some(v) => format!("{base}@py{v}"),
+            None => base,
+        }
     }
 }
 

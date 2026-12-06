@@ -86,11 +86,19 @@ try:
 except Exception:
     pass
 
+# Breaks a package's own requirements don't declare: (package, versions that break, who breaks, its versions
+# affected, why). faster-whisper asks only for av>=11, so pip sees no clash with av 19.
+KNOWN_BREAKS = [
+    ("av", ">=19", "faster-whisper", "<=1.2.1",
+     "faster-whisper {v} still passes metadata_errors to av.open(), which av 19 removed, so Whisper could no longer read audio"),
+]
+
 Version = None
 reqs = []
 try:
     from importlib import metadata
     from packaging.requirements import Requirement
+    from packaging.specifiers import SpecifierSet
     from packaging.version import Version
     for d in metadata.distributions():
         who = d.metadata["Name"]
@@ -126,6 +134,15 @@ for it in items:
             for who, q in reqs:
                 if norm(q.name) == norm(it["name"]) and not q.specifier.contains(latest, prereleases=True):
                     blockers.add(f"{who} needs {q.name}{q.specifier}")
+            for name, bad, who, affected, why in KNOWN_BREAKS:
+                if norm(name) != norm(it["name"]) or not SpecifierSet(bad).contains(latest, prereleases=True):
+                    continue
+                try:
+                    have = metadata.version(who)
+                except Exception:
+                    continue
+                if SpecifierSet(affected).contains(Version(have), prereleases=True):
+                    blockers.add(why.format(v=have))
         except Exception:
             pass
     res.append({"name": it["name"], "version": it["version"], "latest": it["latest_version"],
@@ -157,30 +174,70 @@ print(json.dumps(res))
 pub struct PythonSource;
 
 impl PythonSource {
+    /// Checks every Python that holds packages of its own, not only the one plain `python` runs: after a second
+    /// Python is installed, PATH can point at the empty one while your packages stay in the other.
     pub fn check(cancel: &Cancel) -> SourceResult {
-        let Some(py) = tools::python() else { return SourceResult::absent(UpdateSource::Python) };
+        let all = tools::pythons();
+        let main = tools::main_python(&all).cloned();
+        let targets = Self::targets(&all, main.as_ref());
+        if targets.is_empty() {
+            return SourceResult::absent(UpdateSource::Python);
+        }
         let script = storage::root().join("outdated.py");
         let _ = std::fs::create_dir_all(storage::root());
         if std::fs::write(&script, OUTDATED_SCRIPT).is_err() {
             return SourceResult::failed(UpdateSource::Python, "pip could not check: the check script couldn't be written");
         }
-        let r = proc::run(&py, [script.as_os_str()], minutes(4), None, Some(cancel));
-        let Some(report) = Self::parse_outdated(&r.output) else {
-            return SourceResult::failed(UpdateSource::Python, format!("pip could not check: {}", r.last_line().unwrap_or_default()));
-        };
-        let items = report
-            .items
-            .iter()
-            .map(|o| {
+        let mut items = Vec::new();
+        let mut failures = Vec::new();
+        for p in &targets {
+            let r = proc::run(&p.exe, [script.as_os_str()], minutes(4), None, Some(cancel));
+            let Some(report) = Self::parse_outdated(&r.output) else {
+                failures.push(format!("Python {}: {}", Self::label(p), r.last_line().unwrap_or_default()));
+                continue;
+            };
+            let is_main = main.as_ref().is_some_and(|m| m.exe == p.exe);
+            for o in &report.items {
                 let mut i = UpdateItem::new(UpdateSource::Python, &o.name, &o.name).versions(&o.version, &o.latest);
                 i.is_major = versions::is_major_jump(&o.version, &o.latest);
                 i.blockers = o.blockers.clone();
                 i.scope = Some(o.scope.clone());
                 i.unsafe_reason = Self::unsafe_reason(report.managed_by.as_deref(), o);
-                i
-            })
-            .collect();
-        SourceResult::items(UpdateSource::Python, items, "All Python packages are up to date")
+                if !is_main {
+                    i.python = Some(p.exe.clone());
+                    i.python_version = Some(Self::label(p));
+                    i.name = format!("{} (Python {})", o.name, Self::label(p));
+                }
+                items.push(i);
+            }
+        }
+        if items.is_empty() && failures.len() == targets.len() {
+            return SourceResult::failed(UpdateSource::Python, format!("pip could not check: {}", failures.join("; ")));
+        }
+        let mut res = SourceResult::items(UpdateSource::Python, items, "All Python packages are up to date");
+        let mut lines: Vec<String> = res.message.take().into_iter().collect();
+        if !failures.is_empty() {
+            lines.push(format!("Couldn't check every Python: {}.", failures.join("; ")));
+        }
+        if let Some(m) = tools::python_on_path().and_then(|on_path| crate::toolbox::path_doctor::mismatch_of(&all, &on_path)) {
+            lines.push(format!(
+                "Plain python runs Python {}, but your packages are in Python {}, so scripts that run python won't find them. PATH doctor shows which one runs.",
+                if m.runs_version.is_empty() { m.runs.clone() } else { m.runs_version.clone() },
+                m.main_version
+            ));
+        }
+        res.message = (!lines.is_empty()).then(|| lines.join(" "));
+        res
+    }
+
+    /// The Pythons worth checking: the main one, and any other that has packages besides pip.
+    pub fn targets<'a>(all: &'a [tools::PythonInstall], main: Option<&tools::PythonInstall>) -> Vec<&'a tools::PythonInstall> {
+        all.iter().filter(|p| p.packages > 1 || main.is_some_and(|m| m.exe == p.exe)).collect()
+    }
+
+    /// "3.15", or the python.exe path when the version can't be told.
+    pub fn label(p: &tools::PythonInstall) -> String {
+        if p.version.is_empty() { p.exe.clone() } else { p.version.clone() }
     }
 
     /// Why pip must not touch this package on this PC, or None when it may.
@@ -417,6 +474,26 @@ mod tests {
         assert_eq!(r.items[0].blockers, ["faster-whisper needs av<15"]);
         assert!(PythonSource::parse_outdated("{\"error\": \"boom\"}").is_none());
         assert!(PythonSource::parse_outdated("nothing").is_none());
+    }
+
+    #[test]
+    fn every_python_with_packages_is_checked() {
+        let p = |exe: &str, v: &str, n| tools::PythonInstall { exe: exe.into(), version: v.into(), packages: n };
+        // A bare Python holds only pip and has nothing to update; the main one is always checked.
+        let all = [p(r"C:\Python315\python.exe", "3.15", 2), p(r"C:\Python314\python.exe", "3.14", 104), p(r"C:\Python313\python.exe", "3.13", 1)];
+        let main = tools::main_python(&all);
+        let picked: Vec<&str> = PythonSource::targets(&all, main).iter().map(|x| x.version.as_str()).collect();
+        assert_eq!(picked, ["3.15", "3.14"]);
+        let bare = [p(r"C:\Python313\python.exe", "3.13", 1)];
+        assert_eq!(PythonSource::targets(&bare, tools::main_python(&bare)).len(), 1);
+        assert_eq!(PythonSource::label(&p(r"C:\x\python.exe", "", 3)), r"C:\x\python.exe");
+        // The same package in a second Python is a separate item: ticking or hiding one leaves the other alone.
+        let main_item = UpdateItem::new(UpdateSource::Python, "pymupdf", "pymupdf");
+        let mut other = main_item.clone();
+        other.python_version = Some("3.15".into());
+        assert_ne!(main_item.key(), other.key());
+        assert_ne!(main_item.ignore_key(), other.ignore_key());
+        assert!(other.key().ends_with("@py3.15") && !main_item.key().contains("@py"));
     }
 
     #[test]
