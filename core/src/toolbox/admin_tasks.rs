@@ -14,6 +14,18 @@ fn script(name: &str) -> Option<&'static str> {
 
 /// The elevated side. Writes the script's output to `output` and returns its exit code.
 pub fn run_task(name: &str, output: &str) -> i32 {
+    if name == "fix-system-path" {
+        return match super::path_doctor::fix_system_path_here(&super::path_doctor::analyze_system()) {
+            Ok(b) => {
+                let _ = std::fs::write(output, format!("OK:{b}"));
+                0
+            }
+            Err(e) => {
+                let _ = std::fs::write(output, format!("ERR:{e}"));
+                1
+            }
+        };
+    }
     let Some(s) = script(name) else {
         let _ = std::fs::write(output, format!("unknown task {name}"));
         return 2;

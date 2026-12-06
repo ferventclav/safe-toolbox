@@ -184,7 +184,7 @@ pub fn python() -> Option<String> {
             }
         }
     }
-    roots.sort_by(|a, b| b.1.cmp(&a.1));
+    roots.sort_by_key(|r| std::cmp::Reverse(r.1));
     roots.into_iter().map(|(d, _)| d.join("python.exe")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 

@@ -227,7 +227,7 @@ impl PythonSource {
     }
 
     pub fn parse_snapshot(output: &str) -> Option<(Vec<String>, Vec<String>)> {
-        let json = output.split('\n').map(str::trim).filter(|l| l.starts_with('{')).last()?;
+        let json = output.split('\n').map(str::trim).rfind(|l| l.starts_with('{'))?;
         let doc: Value = serde_json::from_str(json).ok()?;
         let read = |k: &str| -> Option<Vec<String>> {
             Some(doc.get(k)?.as_array()?.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect())
@@ -290,12 +290,11 @@ impl PythonSource {
     pub fn parse_freeze(text: &str) -> BTreeMap<String, (String, String)> {
         let mut map = BTreeMap::new();
         for line in text.split('\n').map(str::trim) {
-            if let Some(i) = line.find("==") {
-                if i > 0 && !line.starts_with('#') {
+            if let Some(i) = line.find("==")
+                && i > 0 && !line.starts_with('#') {
                     let name = &line[..i];
                     map.insert(normalize(name), (name.to_string(), line[i + 2..].to_string()));
                 }
-            }
         }
         map
     }

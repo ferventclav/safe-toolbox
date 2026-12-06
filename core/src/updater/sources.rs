@@ -77,11 +77,10 @@ impl ChocolateySource {
         let name = squash(&winget_item.name);
         for raw in choco_ids {
             let id = squash(&PKG_SUFFIX.replace(raw, ""));
-            if let Some((_, pair)) = KNOWN_PAIRS.iter().find(|(k, _)| *k == id) {
-                if whole.starts_with(pair) {
+            if let Some((_, pair)) = KNOWN_PAIRS.iter().find(|(k, _)| *k == id)
+                && whole.starts_with(pair) {
                     return Some(raw.clone());
                 }
-            }
             if id.len() < 3 || id == "chocolatey" {
                 continue;
             }
@@ -176,12 +175,11 @@ pub mod preflight {
         if reboot_pending() {
             w.push("Windows is waiting for a restart. Installers can fail until then, so restart first if you can.".into());
         }
-        if let Some((on_battery, pct)) = battery() {
-            if on_battery {
+        if let Some((on_battery, pct)) = battery()
+            && on_battery {
                 let pct = pct.filter(|p| *p <= 100).map(|p| format!(" ({p}%)")).unwrap_or_default();
                 w.push(format!("This PC is on battery{pct}. Plug it in: an installer cut off by a flat battery can leave an app broken."));
             }
-        }
         if let Some((_, free)) = crate::disk::system_drive_usage() {
             let free_gb = free as f64 / 1024.0 / 1024.0 / 1024.0;
             if free_gb < 10.0 {
@@ -226,9 +224,7 @@ try {
         // The script's own result line, wherever it is: PowerShell can add progress records (CLIXML) after it.
         let line = output
             .split('\n')
-            .map(str::trim)
-            .filter(|l| l.starts_with("CREATED") || l.starts_with("SKIPPED") || l.starts_with("FAILED"))
-            .last()
+            .map(str::trim).rfind(|l| l.starts_with("CREATED") || l.starts_with("SKIPPED") || l.starts_with("FAILED"))
             .unwrap_or("");
         if line.starts_with("CREATED") {
             "Made a restore point before updating.".into()

@@ -86,11 +86,10 @@ pub fn parse_winget_show(output: &str) -> Vec<NotesLink> {
     if let Some(h) = home {
         links.push(link("Homepage", h));
     }
-    if links.is_empty() {
-        if let Some(u) = urls.into_iter().next() {
+    if links.is_empty()
+        && let Some(u) = urls.into_iter().next() {
             links.push(link("Project page", u));
         }
-    }
     links
 }
 

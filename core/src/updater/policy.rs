@@ -224,14 +224,13 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
         );
     }
     // 4. Another tool owns it; updating it here too would update it twice or confuse that tool.
-    if item.source == UpdateSource::Apps {
-        if let Some(owner) = ChocolateySource::owner_of(item, &ctx.chocolatey_packages) {
+    if item.source == UpdateSource::Apps
+        && let Some(owner) = ChocolateySource::owner_of(item, &ctx.chocolatey_packages) {
             return r(
                 "Managed by Chocolatey",
                 format!("Chocolatey manages this app (package {owner}). Updating it with winget as well leaves Chocolatey's records wrong, so it updates in the Chocolatey group."),
             );
         }
-    }
     if item.source == UpdateSource::Apps && ctx.rustup_present && eq_ic(&item.id, "Rustlang.Rustup") {
         return r("Handled by rustup", "rustup updates itself in the Rust group. winget's record of it is out of date, and updating it through winget could clash with rustup.".into());
     }
@@ -239,11 +238,10 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
         return r("Handled by Claude Code", "This is Claude Code, which updates in its own group, so it isn't installed twice.".into());
     }
     // 4b. winget matched a different app that carries the same name.
-    if item.source == UpdateSource::Apps {
-        if let Some(reason) = different_app(item) {
+    if item.source == UpdateSource::Apps
+        && let Some(reason) = different_app(item) {
             return r("Different app", reason);
         }
-    }
     // 5. Never go backwards.
     if versions::is_downgrade(&item.current, &item.available) {
         return r("Older version", format!("{} is older than the {} you have, so installing it would downgrade.", item.available, item.current));

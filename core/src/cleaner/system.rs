@@ -183,11 +183,10 @@ pub fn infs_in_use() -> HashSet<String> {
     for cls in k.enum_keys().flatten() {
         let Ok(ck) = k.open_subkey(&cls) else { continue };
         for sub in ck.enum_keys().flatten() {
-            if let Ok(inf) = ck.open_subkey(&sub).and_then(|d| d.get_value::<String, _>("InfPath")) {
-                if !inf.is_empty() {
+            if let Ok(inf) = ck.open_subkey(&sub).and_then(|d| d.get_value::<String, _>("InfPath"))
+                && !inf.is_empty() {
                     used.insert(inf.to_lowercase());
                 }
-            }
         }
     }
     used
@@ -235,11 +234,10 @@ pub fn nvidia_driver_version() -> Option<VersionKey> {
             continue;
         }
         let r = proc::run_simple(&exe, ["--query-gpu=driver_version", "--format=csv,noheader"], Duration::from_secs(20));
-        if let Some(line) = r.lines().first().map(|l| l.trim().to_string()) {
-            if r.exit_code == 0 && VERSION_LIKE.is_match(&line) {
+        if let Some(line) = r.lines().first().map(|l| l.trim().to_string())
+            && r.exit_code == 0 && VERSION_LIKE.is_match(&line) {
                 return Some(VersionKey::parse(&line));
             }
-        }
     }
     None
 }

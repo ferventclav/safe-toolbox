@@ -198,8 +198,8 @@ fn codex(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
     let rel = join(&K.home, r".codex\packages\standalone\releases");
     let cur = join(&K.home, r".codex\packages\standalone\current");
     // Only when "current" is a link can the live release be told apart.
-    if paths::exists(&cur) && paths::is_link(&cur) {
-        if let Ok(live) = std::fs::canonicalize(&cur) {
+    if paths::exists(&cur) && paths::is_link(&cur)
+        && let Ok(live) = std::fs::canonicalize(&cur) {
             let live = live.to_string_lossy().trim_start_matches(r"\\?\").to_string();
             for d in g(&[&rel, "*"]) {
                 if !same_path(&d, &live) {
@@ -207,7 +207,6 @@ fn codex(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
                 }
             }
         }
-    }
     let tmp = join(&K.home, r".codex\.tmp");
     if is_dir(&tmp) {
         if ctx.running(&["codex.exe"], &[]) {

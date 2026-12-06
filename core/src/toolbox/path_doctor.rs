@@ -102,14 +102,23 @@ fn normalize(p: &str) -> String {
     std::path::absolute(p).map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string()).trim_end_matches('\\').to_string()
 }
 
-/// The user PATH with the fixable entries removed, keeping order and the rest exactly as written.
-pub fn cleaned(user_raw: &str, entries: &[PathEntry]) -> String {
-    let drop: HashSet<usize> = entries.iter().filter(|e| e.scope == PathScope::User && e.problem != PathProblem::None).map(|e| e.index).collect();
-    user_raw.split(';').enumerate().filter(|(i, p)| !drop.contains(i) && !p.trim().is_empty()).map(|(_, p)| p).collect::<Vec<_>>().join(";")
+/// The PATH for `scope` with the problem entries removed, keeping order and the rest as written.
+pub fn cleaned_for(raw: &str, entries: &[PathEntry], scope: PathScope) -> String {
+    let drop: HashSet<usize> = entries.iter().filter(|e| e.scope == scope && e.problem != PathProblem::None).map(|e| e.index).collect();
+    raw.split(';').enumerate().filter(|(i, p)| !drop.contains(i) && !p.trim().is_empty()).map(|(_, p)| p).collect::<Vec<_>>().join(";")
 }
 
-fn write_user_path(value: &str) -> Result<(), String> {
-    let env = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE).map_err(|_| "Your Environment registry key could not be opened.".to_string())?;
+/// The user PATH with the fixable entries removed, keeping order and the rest exactly as written.
+pub fn cleaned(user_raw: &str, entries: &[PathEntry]) -> String {
+    cleaned_for(user_raw, entries, PathScope::User)
+}
+
+fn write_path(scope: PathScope, value: &str) -> Result<(), String> {
+    let env = match scope {
+        PathScope::User => RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE),
+        PathScope::Machine => RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(MACHINE_KEY, KEY_READ | KEY_WRITE),
+    }
+    .map_err(|_| "The Environment registry key could not be opened.".to_string())?;
     let expandable = env.get_raw_value("Path").map(|v| v.vtype != winreg::enums::RegType::REG_SZ).unwrap_or(true);
     crate::path_env::write_user_path(&env, value, expandable).map_err(|e| e.to_string())?;
     crate::path_env::broadcast_environment_change();
@@ -121,14 +130,23 @@ pub fn fix_user_path(entries: &[PathEntry]) -> Result<String, String> {
     let raw = raw_path(PathScope::User);
     let backup = exports().join(format!("user-path-backup-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
     std::fs::write(&backup, &raw).map_err(|e| e.to_string())?;
-    write_user_path(&cleaned(&raw, entries))?;
+    write_path(PathScope::User, &cleaned_for(&raw, entries, PathScope::User))?;
+    Ok(backup.to_string_lossy().into_owned())
+}
+
+/// Removes problem entries from the system PATH (requires admin). Saves a backup first.
+pub fn fix_system_path_here(entries: &[PathEntry]) -> Result<String, String> {
+    let raw = raw_path(PathScope::Machine);
+    let backup = exports().join(format!("system-path-backup-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::write(&backup, &raw).map_err(|e| e.to_string())?;
+    write_path(PathScope::Machine, &cleaned_for(&raw, entries, PathScope::Machine))?;
     Ok(backup.to_string_lossy().into_owned())
 }
 
 /// Puts back a user PATH saved by fix_user_path.
 pub fn restore(backup_file: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(backup_file).map_err(|e| e.to_string())?;
-    write_user_path(text.trim())
+    write_path(PathScope::User, text.trim())
 }
 
 pub fn latest_backup() -> Option<String> {
@@ -140,18 +158,44 @@ pub fn latest_backup() -> Option<String> {
     files.pop()
 }
 
+fn path_exts() -> Vec<String> {
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    pathext.split(';').filter(|s| !s.is_empty()).map(str::to_lowercase).collect()
+}
+
+fn find_command(cmd: &str, dirs: &[&str], exts: &[String]) -> Option<CommandHit> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() || cmd.contains(['\\', '/', ';']) {
+        return None;
+    }
+    let has_ext = Path::new(cmd).extension().is_some();
+    let found: Vec<String> = dirs
+        .iter()
+        .filter_map(|d| {
+            if has_ext {
+                let f = Path::new(d).join(cmd);
+                f.is_file().then_some(f)
+            } else {
+                exts.iter().map(|x| Path::new(d).join(format!("{cmd}{x}"))).find(|f| f.is_file())
+            }
+        })
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect();
+    (!found.is_empty()).then(|| CommandHit { command: cmd.to_string(), locations: found })
+}
+
 /// Where each common command is found, in PATH order, so a shadowed python or node shows up.
 pub fn commands(entries: &[PathEntry]) -> Vec<CommandHit> {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    let exts: Vec<String> = pathext.split(';').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+    let exts = path_exts();
     let dirs: Vec<&str> = entries.iter().filter(|e| e.problem == PathProblem::None).map(|e| e.expanded.as_str()).collect();
-    COMMON_COMMANDS
-        .iter()
-        .filter_map(|cmd| {
-            let found: Vec<String> = dirs.iter().filter_map(|d| exts.iter().map(|x| Path::new(d).join(format!("{cmd}{x}"))).find(|f| f.is_file())).map(|f| f.to_string_lossy().into_owned()).collect();
-            (!found.is_empty()).then(|| CommandHit { command: cmd.to_string(), locations: found })
-        })
-        .collect()
+    COMMON_COMMANDS.iter().filter_map(|cmd| find_command(cmd, &dirs, &exts)).collect()
+}
+
+/// Looks up any command on PATH in search order.
+pub fn which(entries: &[PathEntry], command: &str) -> Option<CommandHit> {
+    let exts = path_exts();
+    let dirs: Vec<&str> = entries.iter().filter(|e| e.problem == PathProblem::None).map(|e| e.expanded.as_str()).collect();
+    find_command(command, &dirs, &exts)
 }
 
 /// Command links in WinGet\Links whose target file was deleted (the yt-dlp FFmpeg case of 3 Nov 2026).
@@ -200,5 +244,12 @@ mod tests {
         let entries = [e(1, r"C:\Gone", PathProblem::Missing), e(2, r"C:\Users\x\bin", PathProblem::Duplicate), e(3, "", PathProblem::Empty)];
         assert_eq!(cleaned(r"%USERPROFILE%\bin;C:\Gone;C:\Users\x\bin;;C:\tools", &entries), r"%USERPROFILE%\bin;C:\tools");
         assert!(is_store_alias(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"));
+    }
+
+    #[test]
+    fn find_command_ignores_paths_and_blank() {
+        let exts = vec![".exe".to_string()];
+        assert!(find_command("", &[r"C:\Windows"], &exts).is_none());
+        assert!(find_command(r"C:\Windows\cmd.exe", &[r"C:\Windows"], &exts).is_none());
     }
 }

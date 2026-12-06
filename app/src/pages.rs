@@ -72,11 +72,10 @@ pub async fn set_settings(app: AppHandle, settings: ToolboxSettings) -> Result<O
         s.save();
         old
     };
-    if old.theme != settings.theme || old.backdrop != settings.backdrop {
-        if let Some(w) = app.get_webview_window("main") {
+    if (old.theme != settings.theme || old.backdrop != settings.backdrop)
+        && let Some(w) = app.get_webview_window("main") {
             crate::apply_window(&w, &settings);
         }
-    }
     if old.update_check != settings.update_check || old.cleanup_reminder != settings.cleanup_reminder {
         return blocking(move || schedule::sync(&settings, &crate::exe_path()).map(|e| format!("Task Scheduler didn't take the change: {e}"))).await;
     }
@@ -297,7 +296,7 @@ pub fn repair_run(app: AppHandle, id: String) -> Result<(), String> {
         };
         let (ok, declined) = if r.needs_admin && !is_elevated() {
             let _ = app.emit("repair-phase", "Waiting for you to allow admin access…");
-            match repairs::launch_elevated(&r.id) {
+            match repairs::launch_elevated(r.id) {
                 Err(e) if e == "declined" => (false, true),
                 Err(e) => {
                     line(&format!("!! {e}"));
@@ -358,8 +357,35 @@ pub async fn path_state() -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn path_which(command: String) -> Result<Value, String> {
+    blocking(move || {
+        let entries = path_doctor::analyze_system();
+        path_doctor::which(&entries, &command).map(|h| json!({
+            "command": h.command, "runs": h.locations[0], "others": &h.locations[1..], "storeAlias": path_doctor::is_store_alias(&h.locations[0])
+        })).unwrap_or(Value::Null)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn path_fix() -> Result<String, String> {
     blocking(|| path_doctor::fix_user_path(&path_doctor::analyze_system())).await?
+}
+
+#[tauri::command]
+pub async fn path_fix_system() -> Result<String, String> {
+    blocking(|| {
+        if is_elevated() {
+            return path_doctor::fix_system_path_here(&path_doctor::analyze_system());
+        }
+        let out = toolbox::admin_tasks::run_elevated("fix-system-path")?;
+        if let Some(b) = out.strip_prefix("OK:") {
+            Ok(b.trim().to_string())
+        } else {
+            Err(out.strip_prefix("ERR:").unwrap_or(&out).trim().to_string())
+        }
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -376,7 +402,7 @@ pub async fn path_undo() -> Result<String, String> {
 // ------------------------------------------------------------------ big files
 
 #[tauri::command]
-pub async fn big_find(app: AppHandle, min_mb: u64) -> Result<Value, String> {
+pub async fn big_find(app: AppHandle, min_mb: u64, folder: Option<String>) -> Result<Value, String> {
     blocking(move || {
         let last = std::sync::Mutex::new(std::time::Instant::now());
         let report = |dir: &str| {
@@ -386,7 +412,11 @@ pub async fn big_find(app: AppHandle, min_mb: u64) -> Result<Value, String> {
                 let _ = app.emit("big-progress", dir.to_string());
             }
         };
-        let files = big_files::find(&big_files::default_roots(), min_mb * 1024 * 1024, 300, None, Some(&report));
+        let roots = match folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+            Some(f) if Path::new(f).is_dir() => vec![f.to_string()],
+            _ => big_files::default_roots(),
+        };
+        let files = big_files::find(&roots, min_mb * 1024 * 1024, 300, None, Some(&report));
         json!({ "files": files, "downloads": toolbox_core::cleaner::paths::K.downloads(), "taken": toolbox_core::time::now() })
     })
     .await

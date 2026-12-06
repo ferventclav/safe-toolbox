@@ -125,8 +125,8 @@ pub fn apply(plan: &[Repair]) -> Vec<String> {
         }
     }
     let paths: Vec<&Repair> = plan.iter().filter(|r| r.kind == "path").collect();
-    if !paths.is_empty() {
-        if let Ok(env) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+    if !paths.is_empty()
+        && let Ok(env) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
             let raw_value = env.get_raw_value("Path").ok();
             let kind = raw_value.as_ref().map(|v| v.vtype.clone()).unwrap_or(RegType::REG_EXPAND_SZ);
             let raw: String = env.get_value("Path").unwrap_or_default();
@@ -141,7 +141,6 @@ pub fn apply(plan: &[Repair]) -> Vec<String> {
             let _ = crate::path_env::write_user_path(&env, &joined, kind == RegType::REG_EXPAND_SZ);
             crate::path_env::broadcast_environment_change();
         }
-    }
     done
 }
 
@@ -157,16 +156,14 @@ fn newest_in_package(old_file: &str, packages: &Path, exes: &[String]) -> Option
     }
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     walk(&root, &mut |p| {
-        if p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&exes[0])) {
-            if let Some(d) = p.parent() {
-                if exes.iter().all(|e| d.join(e).is_file()) {
+        if p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&exes[0]))
+            && let Some(d) = p.parent()
+                && exes.iter().all(|e| d.join(e).is_file()) {
                     let t = fs::metadata(d).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
                     found.push((t, d.join(&exes[0])));
                 }
-            }
-        }
     });
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found.into_iter().next().map(|(_, p)| p.to_string_lossy().into_owned())
 }
 
@@ -230,7 +227,7 @@ mod tests {
         fs::create_dir_all(&new).unwrap();
         fs::write(new.join("ffmpeg.exe"), b"x").unwrap();
         fs::write(new.join("ffprobe.exe"), b"x").unwrap();
-        let p = plan(&snap, &[entry.clone()], &links, &packages);
+        let p = plan(&snap, std::slice::from_ref(&entry), &links, &packages);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].kind, "path");
         assert_eq!(p[0].target, new.to_string_lossy());

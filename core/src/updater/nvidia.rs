@@ -85,9 +85,7 @@ pub fn extract_json(body: &str) -> Option<String> {
     body.split('\n')
         .map(str::trim)
         .filter_map(|l| l.strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|l| l.starts_with('{'))
-        .last()
+        .map(str::trim).rfind(|l| l.starts_with('{'))
         .map(str::to_string)
 }
 

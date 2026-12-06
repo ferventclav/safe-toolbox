@@ -245,11 +245,10 @@ pub fn install_locations() -> Vec<String> {
     ] {
         let Ok(k) = RegKey::predef(hive).open_subkey_with_flags(key, KEY_READ | KEY_WOW64_64KEY) else { continue };
         for sub in k.enum_keys().flatten() {
-            if let Ok(loc) = k.open_subkey(&sub).and_then(|s| s.get_value::<String, _>("InstallLocation")) {
-                if loc.trim_matches(['"', '\\', ' ']).len() > 3 {
+            if let Ok(loc) = k.open_subkey(&sub).and_then(|s| s.get_value::<String, _>("InstallLocation"))
+                && loc.trim_matches(['"', '\\', ' ']).len() > 3 {
                     locs.push(tools::expand(loc.trim_matches(['"', ' '])));
                 }
-            }
         }
     }
     locs

@@ -382,14 +382,13 @@ pub fn safe_delete(path: &str) -> DeleteReport {
 }
 
 fn clear_read_only(path: &str, a: u32) {
-    if a & ATTR_READONLY != 0 {
-        if let Ok(m) = fs::symlink_metadata(path) {
+    if a & ATTR_READONLY != 0
+        && let Ok(m) = fs::symlink_metadata(path) {
             let mut p = m.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             p.set_readonly(false);
             let _ = fs::set_permissions(path, p);
         }
-    }
 }
 
 fn delete_entry(path: &str, r: &mut DeleteReport) {
@@ -461,14 +460,13 @@ fn drives_to_measure(rules: &[Rule], work: &[(usize, usize)], handler_work: &[(u
     let mut any_action = false;
     for &(ri, ii) in work.iter().chain(handler_work) {
         let it = &rules[ri].items[ii];
-        if let Some(p) = &it.path {
-            if p.len() >= 3 && p.as_bytes()[1] == b':' {
+        if let Some(p) = &it.path
+            && p.len() >= 3 && p.as_bytes()[1] == b':' {
                 let root = p[..3].to_uppercase();
                 if !drives.iter().any(|d| d.eq_ignore_ascii_case(&root)) {
                     drives.push(root);
                 }
             }
-        }
         any_action |= it.action.is_some();
     }
     if any_action {

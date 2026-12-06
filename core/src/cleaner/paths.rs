@@ -112,11 +112,10 @@ pub fn norm(path: &str) -> Option<String> {
         p = p[4..].to_string();
     }
     let mut full = std::path::absolute(&p).ok()?.to_string_lossy().replace('/', "\\");
-    if full.contains('~') {
-        if let Some(long) = long_path(&full) {
+    if full.contains('~')
+        && let Some(long) = long_path(&full) {
             full = long;
         }
-    }
     if full.len() > 3 {
         full = full.trim_end_matches(['\\', '/']).to_string();
     }

@@ -43,7 +43,7 @@ fn run(kind: RunKind, when: Stamp, summary: String, lines: Vec<HistoryLine>, fre
 pub fn read_all(rule_title: &dyn Fn(&str) -> String) -> Vec<HistoryRun> {
     let mut all = read_updates(&crate::updater::storage::runs_csv().to_string_lossy());
     all.extend(read_cleanups(&crate::cleaner::engine::log_path(), rule_title));
-    all.sort_by(|a, b| b.when.cmp(&a.when));
+    all.sort_by_key(|r| std::cmp::Reverse(r.when));
     all
 }
 

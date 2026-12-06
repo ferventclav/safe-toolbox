@@ -315,9 +315,7 @@ pub fn minutes(m: u64) -> Duration {
 pub fn last_json_line(output: &str, object_ok: bool) -> Option<&str> {
     output
         .split('\n')
-        .map(str::trim)
-        .filter(|l| l.starts_with('[') || (object_ok && l.starts_with('{')))
-        .last()
+        .map(str::trim).rfind(|l| l.starts_with('[') || (object_ok && l.starts_with('{')))
 }
 
 #[cfg(test)]

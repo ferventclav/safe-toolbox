@@ -129,12 +129,14 @@ fn stamp() -> String {
 const LOCAL: usize = 0;
 const ADMIN: usize = 1;
 
+type LaneParts = [(usize, usize, String); 2];
+
 /// One progress bar for the two cleans that run at once: the window's own folders and the admin helper's
 /// Windows items. While the quick local deletes run, the bar names what they are on; then the helper's item.
 struct Lanes {
     app: AppHandle,
     /// Each lane's (done, total, current item), and when the bar last redrew.
-    parts: Mutex<([(usize, usize, String); 2], Instant)>,
+    parts: Mutex<(LaneParts, Instant)>,
 }
 
 impl Lanes {
@@ -200,7 +202,10 @@ fn run_admin_job(mode: &str, rule_ids: Vec<String>, stop_file: Option<String>, u
 /// Sizes the Windows group with admin. Ok(message) or Err(reason); "declined" when the prompt was refused.
 #[tauri::command]
 pub async fn cln_scan_admin(app: AppHandle) -> Result<String, String> {
-    let ids: Vec<String> = app.state::<AppState>().cln.lock().unwrap().rules.iter().filter(|r| r.needs_admin).map(|r| r.id.clone()).collect();
+    let mut ids: Vec<String> = app.state::<AppState>().cln.lock().unwrap().rules.iter().filter(|r| r.needs_admin).map(|r| r.id.clone()).collect();
+    if ids.is_empty() {
+        ids = toolbox_core::cleaner::rules::build().into_iter().filter(|r| r.needs_admin).map(|r| r.id).collect();
+    }
     let a = app.clone();
     let r = tauri::async_runtime::spawn_blocking(move || run_admin_job("scan", ids, None, false, &|d, t, c| progress(&a, d, t, c))).await.map_err(|e| e.to_string())??;
     let total = {
@@ -309,15 +314,15 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
         }
         if let Some(before) = before {
             result.freed = before.freed_since();
-            if result.items > 0 {
-                if let Err(e) = engine::append_total(result.freed, None) {
+            if result.items > 0
+                && let Err(e) = engine::append_total(result.freed, None) {
                     engine::write_error(&format!("Could not write runs.csv: {e}"));
                 }
-            }
         }
         {
             let mut c = st.cln.lock().unwrap();
             c.cleaning = false;
+            c.scanning = true;
             c.stop = None;
             if let Some(f) = c.stop_file.take() {
                 let _ = std::fs::remove_file(f);
@@ -325,6 +330,38 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
         }
         st.set_busy(None);
         let _ = app.emit("cln-done", json!({ "freed": result.freed, "items": result.items, "problems": result.problems, "stopped": result.stopped, "declined": declined, "error": error, "helper": !helper.is_empty() }));
+        emit(&app);
+
+        // Rescan automatically so the list and "Clean selected" total reflect what's actually left.
+        let a = app.clone();
+        let last = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+        let report = move |d: usize, t: usize, cur: &str| {
+            let mut l = last.lock().unwrap();
+            if l.elapsed() > Duration::from_millis(120) || d == t {
+                *l = Instant::now();
+                progress(&a, d, t, cur);
+            }
+        };
+        let mut scan = engine::scan(elevated, &report, None);
+        let folders = GuardConfig::from_system().in_use.len();
+        {
+            let mut c = st.cln.lock().unwrap();
+            if !elevated {
+                // Keep any previously elevated Windows scan results, minus the items we just cleaned.
+                for prev in c.rules.iter().filter(|r| r.needs_admin && r.scanned_elevated) {
+                    if let Some(dst) = scan.rules.iter_mut().find(|r| r.id == prev.id) {
+                        *dst = prev.clone();
+                        dst.items.retain(|it| !matches!(it.result.as_deref(), Some("deleted" | "done" | "done by Windows")));
+                    }
+                }
+            }
+            c.rules = scan.rules;
+            c.elapsed = scan.elapsed.as_secs_f64();
+            c.admin = elevated;
+            c.guard_folders = folders;
+            c.scanned = true;
+            c.scanning = false;
+        }
         emit(&app);
     });
     Ok(())

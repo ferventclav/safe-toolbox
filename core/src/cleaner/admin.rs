@@ -77,8 +77,14 @@ pub fn run(job: &AdminJob) -> AdminResult {
     let rules: Vec<Rule> = rules::build().into_iter().filter(|r| r.needs_admin && wanted.contains(r.id.as_str())).collect();
     let ctx = ScanContext::new(ProcessSnapshot::take());
     let guard = Guard::create_default();
+    let scan_progress_file = job.progress_file.clone();
+    let scan_progress = move |done: usize, total: usize, current: &str| {
+        if job.mode == "scan" {
+            crate::updater::storage::append(Path::new(&scan_progress_file), &format!("{done}/{total}\t{current}"));
+        }
+    };
     // Side by side: the driver list (DISM) and Delivery Optimization each take seconds on their own.
-    let mut rules = engine::scan_rules(rules, &ctx, &guard, true, &|_, _, _| {}, None);
+    let mut rules = engine::scan_rules(rules, &ctx, &guard, true, &scan_progress, None);
     let mut result = AdminResult::default();
     if job.mode == "clean" {
         let stop = Cancel::new();

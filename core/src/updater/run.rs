@@ -216,9 +216,21 @@ impl<'a> UpdateRun<'a> {
         let mut notes = Vec::new();
         if !self.stop.requested() {
             self.run_admin(items, stamp, restore_point, &mut notes);
+            let has_local_retries = items.iter().any(|i| i.retry_locally && i.source == UpdateSource::Apps);
+            let snap = has_local_retries.then(path_health::take);
+            let mut ran_local = false;
             for i in items.iter_mut() {
                 if i.retry_locally && i.source == UpdateSource::Apps && !self.stopped(i) {
                     self.retry_locally(i);
+                    ran_local = true;
+                }
+            }
+            if let (Some(snap), true) = (snap, ran_local) {
+                let plan = path_health::plan(&snap, &path_health::user_path_entries(), &path_health::links_dir(), &path_health::packages_dir());
+                let fixes = if plan.is_empty() { Vec::new() } else { path_health::apply(&plan) };
+                self.log(&format!("=== PATH check (after user-scope updates)\n{}", if fixes.is_empty() { "All commands still reachable".to_string() } else { fixes.join("\n") }));
+                if !fixes.is_empty() {
+                    notes.push(format!("{}.", fixes.join(". ")));
                 }
             }
         }
@@ -363,14 +375,22 @@ impl<'a> UpdateRun<'a> {
         self.say(ADMIN, &format!("Installing {} as you…", item.name));
         // The window itself may be elevated (a "run as administrator" setting on the exe), so this borrows
         // Explorer's token to really run as the user.
-        let r = proc::run_as_user(&tools::winget(), &winget::upgrade_args(item, false), minutes(45));
-        self.log_block(&format!("=== {} [{}] (as the user)", item.name, item.id), &r);
+        let mut r = proc::run_as_user(&tools::winget(), &winget::upgrade_args(item, false), minutes(45));
+        let mut o = winget::classify(r.exit_code, &r.output, false);
+        if o == WingetOutcome::RetryForce {
+            self.log_block(&format!("=== {} [{}] (as the user)", item.name, item.id), &r);
+            r = proc::run_as_user(&tools::winget(), &winget::upgrade_args(item, true), minutes(45));
+            self.log_block(&format!("=== {} [{}] (as the user, --force)", item.name, item.id), &r);
+            o = winget::classify(r.exit_code, &r.output, false);
+        } else {
+            self.log_block(&format!("=== {} [{}] (as the user)", item.name, item.id), &r);
+        }
         keep(item, &r);
-        let o = winget::classify(r.exit_code, &r.output, false);
         item.reboot_needed |= o == WingetOutcome::OkReboot;
         let (status, msg) = match o {
             WingetOutcome::Ok | WingetOutcome::OkReboot => (ItemStatus::Done, "Updated (as you, without admin)".to_string()),
             WingetOutcome::AlreadyCurrent => (ItemStatus::Done, "Already up to date".to_string()),
+            WingetOutcome::InUse => (ItemStatus::Failed, "A file was in use. Close the app and try again.".to_string()),
             _ => (ItemStatus::Failed, format!("Didn't install as you either: {}", winget::failure_reason(&r))),
         };
         self.set(item, status, Some(msg.as_str()));

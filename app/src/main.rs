@@ -74,8 +74,8 @@ fn background_mode(scheduled: bool, json: bool) -> i32 {
             return 0;
         }
         let mut summary = background::run(updates, cleanup, &settings, &Cancel::new());
-        if scheduled && settings.notify {
-            if let Some((title, body)) = background::notification(&summary, &settings, updates, cleanup) {
+        if scheduled && settings.notify
+            && let Some((title, body)) = background::notification(&summary, &settings, updates, cleanup) {
                 let fresh = updates && !summary.updates.is_empty() && summary.notified_updates.as_deref() != Some(summary.updates_key().as_str());
                 register_notifications();
                 match notify::show(&title, &body, if fresh { "updates" } else { "cleanup" }) {
@@ -87,7 +87,6 @@ fn background_mode(scheduled: bool, json: bool) -> i32 {
                     Err(e) => toolbox::write_error(&format!("Notification failed: {e}")),
                 }
             }
-        }
         if json {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
         }
@@ -134,11 +133,10 @@ fn restore_bounds(w: &WebviewWindow, s: &ToolboxSettings) {
 fn save_bounds(w: &Window, st: &AppState) {
     let mut s = st.settings.lock().unwrap();
     let max = w.is_maximized().unwrap_or(false);
-    if !max && !w.is_minimized().unwrap_or(false) {
-        if let (Ok(p), Ok(z)) = (w.outer_position(), w.inner_size()) {
+    if !max && !w.is_minimized().unwrap_or(false)
+        && let (Ok(p), Ok(z)) = (w.outer_position(), w.inner_size()) {
             s.window_bounds = Some(vec![p.x, p.y, z.width as i32, z.height as i32]);
         }
-    }
     s.window_maximized = max;
     s.save();
 }
@@ -180,7 +178,9 @@ fn run_window(page: Option<String>) {
             pages::repair_list,
             pages::repair_run,
             pages::path_state,
+            pages::path_which,
             pages::path_fix,
+            pages::path_fix_system,
             pages::path_undo,
             pages::big_find,
             pages::big_recycle,

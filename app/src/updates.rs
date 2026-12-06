@@ -41,11 +41,10 @@ impl Upd {
         let ctx = policy::PolicyContext::from(self.settings(), choco, rustup);
         policy::apply_all(&mut self.items, &ctx);
         for i in self.items.iter_mut() {
-            if let Some(&on) = self.manual.get(&i.key()) {
-                if i.selectable && !i.hidden {
+            if let Some(&on) = self.manual.get(&i.key())
+                && i.selectable && !i.hidden {
                     i.selected = on;
                 }
-            }
         }
     }
 

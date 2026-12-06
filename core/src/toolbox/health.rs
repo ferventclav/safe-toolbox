@@ -163,14 +163,13 @@ pub fn merge(mut events: Vec<Crash>) -> Vec<Crash> {
     events.sort_by_key(|c| c.when);
     let mut merged: Vec<Crash> = Vec::new();
     for c in events {
-        if let Some(last) = merged.last_mut() {
-            if (c.when - last.when).abs() <= TimeDelta::minutes(10) {
+        if let Some(last) = merged.last_mut()
+            && (c.when - last.when).abs() <= TimeDelta::minutes(10) {
                 if rank(&c) > rank(last) {
                     *last = Crash { when: last.when, ..c };
                 }
                 continue;
             }
-        }
         merged.push(c);
     }
     merged.reverse();
@@ -316,7 +315,7 @@ pub fn batteries() -> Vec<BatteryHealth> {
 /// powercfg writes UTF-8, sometimes with a BOM; UTF-16 is handled in case a build changes that.
 fn decode(b: &[u8]) -> String {
     if b.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(b).trim_start_matches('\u{feff}').to_string()

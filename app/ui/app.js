@@ -112,13 +112,16 @@ async function render(only) {
   renderQueued = true;
   await Promise.resolve();
   renderQueued = false;
-  const main = $('#main'), top = main.scrollTop, fid = document.activeElement?.dataset?.fid;
+  const main = $('#main'), top = main.scrollTop, act = document.activeElement, fid = act?.dataset?.fid, selStart = act?.selectionStart, selEnd = act?.selectionEnd;
   const html = await R[S.page]();
   if (html == null) return;
   $('#page').innerHTML = html;
   main.scrollTop = top;
   window.FluentDesktop?.init($('#page'));
-  if (fid) $(`[data-fid="${CSS.escape(fid)}"]`)?.focus();
+  if (fid) {
+    const f = $(`[data-fid="${CSS.escape(fid)}"]`);
+    if (f) { f.focus(); if (selStart != null && f.setSelectionRange) try { f.setSelectionRange(selStart, selEnd); } catch {} }
+  }
 }
 
 document.addEventListener('click', e => {
@@ -132,6 +135,14 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   const t = e.target.closest('[data-chg]');
   if (t && A[t.dataset.chg]) A[t.dataset.chg](t.dataset.arg, t, e);
+});
+document.addEventListener('input', e => {
+  const t = e.target.closest('[data-inp]');
+  if (t && A[t.dataset.inp]) A[t.dataset.inp](t.value, t, e);
+});
+document.addEventListener('submit', e => {
+  const f = e.target.closest('[data-sub]');
+  if (f && A[f.dataset.sub]) { e.preventDefault(); A[f.dataset.sub](f, e); }
 });
 
 /* ---------------------------------------------------------------- appearance */
@@ -186,7 +197,7 @@ R.home = async () => {
   if (c?.scanned && !c.scanning) {
     const t = tickedTotal();
     clnNum = t >= 50 * MB ? size(t) + ' to free' : 'Nothing much to clean';
-    clnSub = t >= 50 * MB ? 'Ticked by default, nothing you\'d miss.' : 'Ticked by default, nothing you\'d miss.';
+    clnSub = t >= 50 * MB ? 'Ticked by default, nothing you\'d miss.' : 'Only a small amount of cache is waiting.';
   }
   const dr = h?.drive || c?.drive, used = dr ? 1 - dr.free / dr.total : null;
   // Health card
@@ -261,9 +272,13 @@ R.updates = () => {
   if (u.checking) summary = `Checking… ${u.total - u.pending} of ${u.total} done`;
   else if (u.checked) summary = safe.length ? `${plural(safe.length, 'safe update')}${hidden.length ? `, ${hidden.length} left out for safety` : ''}` : 'Everything safe is up to date' + (hidden.length ? `, ${hidden.length} left out for safety` : '');
   const run = u.running;
+  const filter = (S.updFilter || '').trim().toLowerCase();
+  const matchUpd = i => !filter || i.displayName.toLowerCase().includes(filter) || i.id.toLowerCase().includes(filter);
+  const allSafeSel = safe.length > 0 && sel.length === safe.length;
   const cmds = [
     btn(`${ico('refresh')}<span>Check again</span>`, `data-act="updCheck" ${u.checking || run ? 'disabled' : ''}`),
     toggle(u.includeMajors, `data-chg="updMajors" ${run ? 'disabled' : ''}`, 'Include major versions'),
+    safe.length > 1 && !u.checking && !run ? btn(allSafeSel ? 'Deselect all' : 'Select all', `data-act="updAll" data-arg="${allSafeSel ? '0' : '1'}"`) : '',
     run ? btn(`${ico('stop')}<span>${S.stopping ? 'Stopping after this update…' : 'Stop after this update'}</span>`, `data-act="updStop" ${S.stopping ? 'disabled' : ''} title="Stop after the update that is installing now"`)
       : btn(sel.length ? `Update selected (${sel.length})` : 'Update selected', `data-act="updRun" ${sel.length && !u.checking ? '' : 'disabled'}`, 'fd-btn--accent'),
     more([['Roll back the last Python update', 'updRollback'], ['Open the NVIDIA app', 'updNvidia'], ['Windows Update settings', 'open', 'ms-settings:windowsupdate'], ['Open the update logs', 'tool', 'update-logs']]),
@@ -272,19 +287,25 @@ R.updates = () => {
   if (!u.isAdmin && sel.some(i => i.needsAdmin) && !run) notes.push(infobar('info', 'One admin prompt', 'Windows will ask for admin once, for the updates that need it. Everything else runs as you.'));
   if (u.checked && u.warnings.length && !run) notes.push(infobar('caution', 'Before you update', u.warnings.map(esc).join(' ')));
   if (S.bars.updates) notes.push(S.bars.updates);
-  const groups = u.sources.filter(s => !s.absent && (s.done || u.checking)).map(s => updGroup(s, u)).join('');
-  const hiddenHtml = hidden.length ? `<details class="fd-expander" style="margin-top:12px"><summary><span>Left out for safety (${hidden.length}). These aren't listed above, so they can't be ticked by accident.</span><span class="fd-expander__chev"><i class="fd-i fd-i--12 fd-i-chevron-down" aria-hidden="true"></i></span></summary><div class="fd-expander__content"><div class="stack stack--12">${hidden.map(i => `<div class="row row--top"><span class="grow"><span class="fd-body-strong">${esc(i.displayName)}</span> <span class="muted mono">${esc(ver(i))}</span><br><small class="muted">${esc(i.note || i.unsafeReason || i.badge || '')}</small></span>${i.ignoredByUser ? btn('Show again', `data-act="updShow" data-arg="${esc(i.key)}"`) : ''}</div>`).join('')}</div></div></details>` : '';
+  const groups = u.sources.filter(s => !s.absent && (s.done || u.checking)).map(s => updGroup(s, u, matchUpd)).filter(Boolean).join('');
+  const filteredHidden = hidden.filter(matchUpd);
+  const hiddenHtml = filteredHidden.length ? `<details class="fd-expander" style="margin-top:12px"><summary><span>Left out for safety (${filteredHidden.length}). These aren't listed above, so they can't be ticked by accident.</span><span class="fd-expander__chev"><i class="fd-i fd-i--12 fd-i-chevron-down" aria-hidden="true"></i></span></summary><div class="fd-expander__content"><div class="stack stack--12">${filteredHidden.map(i => `<div class="row row--top"><span class="grow"><span class="fd-body-strong">${esc(i.displayName)}</span> <span class="muted mono">${esc(ver(i))}</span><br><small class="muted">${esc(i.note || i.unsafeReason || i.badge || '')}</small></span>${i.ignoredByUser ? btn('Show again', `data-act="updShow" data-arg="${esc(i.key)}"`) : ''}</div>`).join('')}</div></div></details>` : '';
+  const filterBox = u.checked && (safe.length + hidden.length >= 4)
+    ? `<input class="fd-textbox right" type="search" placeholder="Filter updates…" value="${esc(S.updFilter || '')}" data-inp="updFilter" data-fid="upd-filter" aria-label="Filter updates" style="min-width:200px">`
+    : '';
   const body = u.checked || u.checking
-    ? `<div class="stack stack--12">${groups || `<div class="loading">${ring()}<span>Checking apps, Windows, drivers and dev tools…</span></div>`}</div>${hiddenHtml}`
+    ? `<div class="stack stack--12">${groups || (filter ? `<div class="empty">${ico('info')}<span>No updates match "${esc(S.updFilter)}".</span></div>` : `<div class="loading">${ring()}<span>Checking apps, Windows, drivers and dev tools…</span></div>`)}</div>${hiddenHtml}`
     : `<div class="empty">${ico('info')}<span>Press Check again to look for updates.</span></div>`;
   return head('Updates', 'Apps, Windows, drivers and your dev tools, checked in one place. Only updates that are safe to install are listed; anything that could break something is left out, and the end of the list says why.', cmds)
-    + `<div class="status"><span class="fd-subtitle">${esc(summary)}</span><span class="muted">${u.lastChecked ? `Checked ${esc(ago(u.lastChecked))}` : ''}${u.lastUpdated ? `, last updated ${esc(ago(u.lastUpdated))}` : ''}</span>${run && S.updStatus ? `<span class="muted">${esc(S.updStatus)}</span>` : ''}</div>`
+    + `<div class="status"><span class="fd-subtitle">${esc(summary)}</span><span class="muted">${u.lastChecked ? `Checked ${esc(ago(u.lastChecked))}` : ''}${u.lastUpdated ? `, last updated ${esc(ago(u.lastUpdated))}` : ''}</span>${run && S.updStatus ? `<span class="muted">${esc(S.updStatus)}</span>` : ''}${filterBox}</div>`
     + (run || u.checking ? `<div style="margin:-4px 0 12px">${progress(u.checking ? (u.total - u.pending) / u.total : null, 'Progress')}</div>` : '')
     + `<div class="notes">${notes.join('')}</div><div class="split"><div>${body}</div><aside class="fd-card side" aria-label="Details">${updDetails()}</aside></div>`;
 };
 
-function updGroup(s, u) {
-  const items = u.items.filter(i => i.source === s.source && (!i.hidden || i.status === 'Done'));
+function updGroup(s, u, matchUpd = () => true) {
+  const allItems = u.items.filter(i => i.source === s.source && (!i.hidden || i.status === 'Done'));
+  const items = allItems.filter(matchUpd);
+  if (S.updFilter?.trim() && !items.length) return '';
   const pend = items.filter(isPending), hiddenN = u.items.filter(i => i.source === s.source && i.hidden).length, wu = s.source === 'Windows';
   let status;
   if (!s.done) status = 'Checking…';
@@ -318,7 +339,7 @@ function updDetails() {
   if (i.needsAdmin) f.push(['Admin', 'Yes, in the one admin step of the run']);
   if (i.result) f.push(['Result', i.result]);
   const notes = S.notes[i.key];
-  if (notes === undefined) { S.notes[i.key] = null; invoke('upd_notes', { key: i.key }).then(n => { S.notes[i.key] = n; render('updates'); }); }
+  if (notes === undefined) { S.notes[i.key] = null; invoke('upd_notes', { key: i.key }).then(n => { S.notes[i.key] = n; if (S.page === 'updates' && S.sel.updates === i.key) render('updates'); }); }
   const links = notes == null ? '<span class="muted">Looking up the release notes…</span>' : notes.length ? notes.map(l => `<a class="fd-link" data-act="open" data-arg="${esc(l.url)}">${esc(l.label)}</a>`).join('<br>') : '<span class="muted">No release notes found.</span>';
   return `<h2 class="fd-subtitle break">${esc(i.displayName)}</h2><p class="muted" style="margin-top:4px">${esc(defaultWhy(i))}</p>
     <dl class="facts">${f.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${k === 'Runs' ? v : esc(v)}</dd>`).join('')}<dt>What's new</dt><dd>${links}</dd></dl>
@@ -329,6 +350,8 @@ function updDetails() {
 }
 
 A.updCheck = () => { S.bars.updates = ''; invoke('upd_check'); };
+A.updFilter = v => { S.updFilter = v; render('updates'); };
+A.updAll = on => invoke('upd_select', { keys: safeItems().map(i => i.key), on: on === '1' });
 A.updMajors = (_, el) => invoke('upd_majors', { on: el.checked });
 A.updTick = (key, el) => invoke('upd_select', { keys: [key], on: el.checked });
 A.updGroup = (src, el) => invoke('upd_select', { keys: safeItems().filter(i => i.source === src).map(i => i.key), on: el.checked });
@@ -363,7 +386,7 @@ R.cleanup = () => {
   if (!c) return '';
   const dr = c.drive, used = dr ? 1 - dr.free / dr.total : 0;
   const sel = tickedRules(), total = tickedTotal(), unknown = sel.some(r => r.unknownSize);
-  const busy = c.scanning || c.cleaning;
+  const busy = c.scanning || c.cleaning || S.clnAdminBusy;
   const cmds = [
     btn(`${ico('refresh')}<span>Rescan</span>`, `data-act="clnScan" ${busy ? 'disabled' : ''}`),
     btn(`${ico('protect')}<span>Protect a folder</span>`, `data-act="clnProtect" ${busy ? 'disabled' : ''}`),
@@ -375,6 +398,7 @@ R.cleanup = () => {
   const prog = S.clnProgress;
   let status = '';
   if (c.scanning) status = `Scanning… ${prog?.current || ''}`;
+  else if (S.clnAdminBusy) status = `Scanning Windows items… ${prog?.current || ''}`;
   else if (c.cleaning) status = `${S.clnPhase || 'Cleaning…'} ${prog?.current || ''}`;
   else if (c.scanned) status = `Found ${size(c.rules.filter(r => r.canClean).reduce((a, r) => a + r.total, 0))} in ${c.elapsed.toFixed(1)} s.`;
   const groups = c.groups.map(g => clnGroup(g, c.rules.filter(r => r.group === g.id), c)).join('');
@@ -398,8 +422,11 @@ function clnGroup(g, rules, c) {
   }).join('');
   const admin = adminScan ? `<div class="item"><span class="item__main"><span>What Disk Cleanup's system-file mode clears. Scanning it needs admin.</span><small>Windows asks for admin once. Only Windows' own folders are scanned this way.</small></span><span class="item__end">${btn(`${ico('shield')}<span>Scan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Scan the Windows group with admin"`)}</span></div>` : '';
   if (!rows && !admin) return '';
+  const adminRescan = g.id === 'Windows' && !c.admin && rules.some(r => r.scannedElevated)
+    ? btn(`${ico('shield')}<span>Rescan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Rescan the Windows group with admin"`)
+    : '';
   return `<section class="fd-card group"><div class="group__head">${live.length ? check(allOn, `data-chg="clnGroup" data-arg="${g.id}" aria-label="Select everything in ${esc(g.title)}"`, '', c.cleaning) : ico(GROUP_ICON[g.id], 't-muted')}
-    <div class="group__title"><h2 class="fd-body-strong">${esc(g.title)}</h2><small>${esc(g.blurb)}</small></div><span class="small nowrap muted">${live.length ? size(live.reduce((a, r) => a + r.total, 0)) : ''}</span></div>${rows}${admin}</section>`;
+    <div class="group__title"><h2 class="fd-body-strong">${esc(g.title)}</h2><small>${esc(g.blurb)}</small></div>${adminRescan}<span class="small nowrap muted">${live.length ? size(live.reduce((a, r) => a + r.total, 0)) : ''}</span></div>${rows}${admin}</section>`;
 }
 
 function clnKept(c) {
@@ -423,10 +450,10 @@ A.clnTick = (id, el) => invoke('cln_tick', { ids: [id], on: el.checked });
 A.clnGroup = (g, el) => invoke('cln_tick', { ids: S.cln.rules.filter(r => r.group === g && r.canClean).map(r => r.id), on: el.checked });
 A.clnStop = () => { S.clnStopping = true; invoke('cln_stop'); render('cleanup'); };
 A.clnAdmin = async () => {
-  S.clnAdminBusy = true; S.bars.cleanup = infobar('info', 'Waiting for you to allow admin access…'); render('cleanup');
+  S.clnAdminBusy = true; S.clnProgress = null; S.bars.cleanup = infobar('info', 'Waiting for you to allow admin access…'); render('cleanup');
   try { S.bars.cleanup = infobar('success', await invoke('cln_scan_admin')); }
   catch (e) { S.bars.cleanup = String(e) === 'declined' ? infobar('caution', 'Admin access was declined, so the Windows group wasn\'t scanned.') : infobar('critical', 'The Windows scan failed', esc(e)); }
-  S.clnAdminBusy = false; render('cleanup');
+  S.clnAdminBusy = false; S.clnProgress = null; render('cleanup');
 };
 A.clnClean = async () => {
   const sel = tickedRules(), n = sel.reduce((a, r) => a + r.itemCount, 0), bytes = tickedTotal();
@@ -454,15 +481,20 @@ A.clnProtect = async () => {
 /* ================================================================ Big files */
 const KINDS = [['All', 'All files'], ['Video', 'Videos'], ['DiskImage', 'Disk images'], ['Archive', 'Archives'], ['Installer', 'Installers'], ['Audio', 'Audio'], ['AiModel', 'AI models'], ['Other', 'Other']];
 const KIND_ICON = { Video: 'video', DiskImage: 'disc', Archive: 'zip', Installer: 'download', Audio: 'music', AiModel: 'chip', Other: 'doc' };
-S.big = { min: 100, kind: 'All', files: null, busy: false, where: '' };
+S.big = { min: 100, kind: 'All', files: null, busy: false, where: '', folder: null, filter: '' };
 R.storage = () => {
   const b = S.big;
   if (b.files === null && !b.busy) A.bigFind();
   const sizes = [[50, '50 MB'], [100, '100 MB'], [500, '500 MB'], [1024, '1 GB']];
   const cmds = `<span class="muted">At least</span>${combo('bigMin', sizes.map(([v, l]) => [String(v), l]), String(b.min), 'Smallest size to list')}
+    ${btn(`${ico('folder')}<span>Folder…</span>`, `data-act="bigFolder" ${b.busy ? 'disabled' : ''} title="Scan a specific folder or drive instead of your profile"`)}
+    ${b.folder ? btn('Use profile', `data-act="bigProfile" ${b.busy ? 'disabled' : ''}`) : ''}
     ${btn(`${ico('refresh')}<span>Find big files</span>`, `data-act="bigFind" ${b.busy ? 'disabled' : ''}`, 'fd-btn--accent')}
     ${more([['Storage settings', 'open', 'ms-settings:storagesense'], ['Open the Recycle Bin', 'open', 'shell:RecycleBinFolder']])}`;
-  const shown = (b.files || []).filter(f => b.kind === 'All' || f.kind === b.kind);
+  const q = (b.filter || '').trim().toLowerCase();
+  const matchQ = f => !q || f.name.toLowerCase().includes(q) || f.folder.toLowerCase().includes(q);
+  const byQ = (b.files || []).filter(matchQ);
+  const shown = byQ.filter(f => b.kind === 'All' || f.kind === b.kind);
   const total = shown.reduce((a, f) => a + f.size, 0);
   const year = Date.now() - 365 * 864e5;
   const rows = shown.map(f => {
@@ -475,18 +507,23 @@ R.storage = () => {
       <button class="fd-btn fd-btn--subtle fd-btn--icon" type="button" data-act="reveal" data-arg="${esc(f.path)}" aria-label="Show ${esc(f.name)} in its folder" title="Show in folder">${ico('folder')}</button>
       <button class="fd-btn fd-btn--subtle fd-btn--icon" type="button" data-act="bigRecycle" data-arg="${esc(f.path)}" aria-label="Move ${esc(f.name)} to the Recycle Bin" title="Move to the Recycle Bin">${ico('recycle')}</button></span></div>`;
   }).join('');
-  const tabs = `<div class="fd-selector" role="tablist" aria-label="Kind of file" style="margin-bottom:12px">${KINDS.map(([k, l]) => `<button class="fd-selector-item" type="button" role="tab" aria-selected="${b.kind === k}" ${b.kind === k ? '' : 'tabindex="-1"'} data-act="bigKind" data-arg="${k}">${esc(l)}</button>`).join('')}</div>`;
+  const counts = { All: byQ.length };
+  byQ.forEach(f => { counts[f.kind] = (counts[f.kind] || 0) + 1; });
+  const tabs = `<div class="row wrap" style="margin-bottom:12px;gap:12px"><div class="fd-selector" role="tablist" aria-label="Kind of file">${KINDS.map(([k, l]) => `<button class="fd-selector-item" type="button" role="tab" aria-selected="${b.kind === k}" ${b.kind === k ? '' : 'tabindex="-1"'} data-act="bigKind" data-arg="${k}">${esc(l)}${b.files ? ` (${counts[k] || 0})` : ''}</button>`).join('')}</div><input class="fd-textbox right" type="search" placeholder="Filter by name or folder…" value="${esc(b.filter || '')}" data-inp="bigFilter" data-fid="big-filter" aria-label="Filter big files" style="min-width:220px"></div>`;
   let list;
-  if (b.busy) list = `<div class="loading">${ring()}<span class="break">Looking in ${esc(b.where || 'your profile')}…</span></div>`;
-  else if (!shown.length) list = `<div class="empty">${ico('info')}<span>${b.files?.length ? 'None of this kind.' : 'Nothing that size in your profile.'}</span></div>`;
-  else list = `<section class="fd-card group"><div class="group__head"><div class="group__title"><h2 class="fd-body-strong">${plural(shown.length, 'file')}, ${size(total)}</h2><small>${b.files.length >= 300 ? 'The 300 largest. ' : ''}Looked through your profile at ${b.taken ? hm(new Date(b.taken)) : ''}.</small></div></div>${rows}</section>`;
-  return head('Big files', 'Your largest files across Desktop, Documents, Downloads, Videos and the rest of your profile, so you can decide what to keep. Nothing is deleted: a file you choose goes to the Recycle Bin, so it can be restored.', cmds)
+  if (b.busy) list = `<div class="loading">${ring()}<span class="break">Looking in ${esc(b.where || b.folder || 'your profile')}…</span></div>`;
+  else if (!shown.length) list = `<div class="empty">${ico('info')}<span>${b.files?.length ? 'None match this filter.' : 'Nothing that size here.'}</span></div>`;
+  else list = `<section class="fd-card group"><div class="group__head"><div class="group__title"><h2 class="fd-body-strong">${plural(shown.length, 'file')}, ${size(total)}</h2><small>${b.files.length >= 300 ? 'The 300 largest. ' : ''}Looked through ${esc(b.folder || 'your profile')} at ${b.taken ? hm(new Date(b.taken)) : ''}.</small></div></div>${rows}</section>`;
+  return head('Big files', 'Your largest files across Desktop, Documents, Downloads, Videos and the rest of your profile, or any folder you pick. Nothing is deleted: a file you choose goes to the Recycle Bin, so it can be restored.', cmds)
     + `<div class="notes">${S.bars.storage || ''}</div>${tabs}${list}`;
 };
 A.bigKind = k => { S.big.kind = k; render('storage'); };
+A.bigFilter = v => { S.big.filter = v; render('storage'); };
+A.bigFolder = async () => { const f = await invoke('pick_folder'); if (f) { S.big.folder = f; A.bigFind(); } };
+A.bigProfile = () => { S.big.folder = null; A.bigFind(); };
 A.bigFind = async () => {
   const b = S.big; b.busy = true; b.where = ''; render('storage');
-  try { const r = await invoke('big_find', { minMb: b.min }); b.files = r.files; b.downloads = r.downloads; b.taken = r.taken; }
+  try { const r = await invoke('big_find', { minMb: b.min, folder: b.folder }); b.files = r.files; b.downloads = r.downloads; b.taken = r.taken; }
   catch (e) { b.files = []; S.bars.storage = infobar('critical', 'The search stopped', esc(e)); }
   b.busy = false; render('storage');
 };
@@ -563,14 +600,17 @@ A.healthRestore = async () => {
 
 /* ================================================================ Repair */
 S.rep = { list: null, out: [], running: null, phase: '' };
+const formatRepairLine = l => l.startsWith('## ') ? `<span class="h">${esc(l.slice(3))}</span>` : l.startsWith('== ') ? `<span class="ok">${esc(l.slice(3))}</span>` : l.startsWith('!! ') ? `<span class="bad">${esc(l.slice(3))}</span>` : esc(l);
 R.repair = async () => {
   const r = S.rep;
   if (!r.list) r.list = await invoke('repair_list');
-  const cmds = btn(`${ico('copy')}<span>Copy the output</span>`, `data-act="repCopy" ${r.out.length ? '' : 'disabled'}`) + more([['Windows troubleshooters', 'open', 'ms-settings:troubleshoot'], ['Recovery options', 'open', 'ms-settings:recovery']]);
+  const cmds = btn(`${ico('copy')}<span>Copy the output</span>`, `data-act="repCopy" ${r.out.length ? '' : 'disabled'}`)
+    + btn('Clear', `data-act="repClear" ${r.out.length && !r.running ? '' : 'disabled'}`)
+    + more([['Windows troubleshooters', 'open', 'ms-settings:troubleshoot'], ['Recovery options', 'open', 'ms-settings:recovery']]);
   const cards = r.list.map(x => `<section class="fd-card" style="display:flex;flex-direction:column;gap:8px"><div class="row wrap" style="gap:8px"><h2 class="fd-body-strong grow">${esc(x.title)}</h2>${x.needsAdmin ? badge('Asks for admin', 'neutral') : ''}${x.restartAfter ? badge('Restart after', 'caution') : ''}</div>
     <p>${esc(x.what)}</p><p class="muted small">${esc(x.heads)}</p><p class="muted small mono break">${x.steps.map(s => esc(s.command)).join('<br>')}</p>
     <div>${btn(r.running === x.id ? `${ring('Running')}<span>Running…</span>` : `${ico('play')}<span>Run</span>`, `data-act="repRun" data-arg="${x.id}" ${r.running ? 'disabled' : ''}`)}</div></section>`).join('');
-  const out = r.out.length ? r.out.map(l => l.startsWith('## ') ? `<span class="h">${esc(l.slice(3))}</span>` : l.startsWith('== ') ? `<span class="ok">${esc(l.slice(3))}</span>` : l.startsWith('!! ') ? `<span class="bad">${esc(l.slice(3))}</span>` : esc(l)).join('\n') : '<span class="muted">Pick a repair. Its output shows here as it runs.</span>';
+  const out = r.out.length ? r.out.map(formatRepairLine).join('\n') : '<span class="muted">Pick a repair. Its output shows here as it runs.</span>';
   return head('Repair', 'Fixes for common Windows problems. Each one is a documented Windows command, and you see everything it prints. For damaged system files, Microsoft\'s order is used: DISM repairs the Windows image first, then SFC checks the files.', cmds)
     + `<div class="notes">${S.bars.repair || ''}</div><div class="split"><div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr))">${cards}</div>
     <aside class="fd-card side" aria-label="Output"><div class="row" style="margin-bottom:8px"><h2 class="fd-subtitle grow">Output</h2>${r.running ? `<span class="muted small">${esc(r.phase)}</span>` : ''}</div><pre class="out mono" id="rep-out">${out}</pre></aside></div>`;
@@ -583,6 +623,7 @@ A.repRun = async id => {
   render('repair');
 };
 A.repCopy = () => navigator.clipboard.writeText(S.rep.out.join('\n')).then(() => { S.bars.repair = infobar('success', 'Copied the output.'); render('repair'); });
+A.repClear = () => { S.rep.out = []; S.bars.repair = ''; render('repair'); };
 
 /* ================================================================ PATH doctor */
 const PROBLEM = { Missing: 'The folder doesn\'t exist', Duplicate: 'Repeats', Empty: 'Empty entry (two semicolons in a row)', NotAFolder: 'Points to a file, not a folder' };
@@ -590,8 +631,10 @@ R.path = async () => {
   if (!S.pathState) S.pathState = await invoke('path_state').catch(e => ({ error: String(e) }));
   const p = S.pathState;
   const fixable = (p.entries || []).filter(e => e.fixable);
+  const sysFix = (p.entries || []).filter(e => e.scope === 'Machine' && e.problem !== 'None');
   const cmds = btn(`${ico('refresh')}<span>Check again</span>`, 'data-act="pathAgain"')
-    + btn(fixable.length ? `Fix my user PATH (${fixable.length})` : 'Fix my user PATH', `data-act="pathFix" ${fixable.length ? '' : 'disabled'}`, 'fd-btn--accent')
+    + btn(fixable.length ? `Fix my user PATH (${fixable.length})` : 'Fix my user PATH', `data-act="pathFix" ${fixable.length ? '' : 'disabled'}`, fixable.length || !sysFix.length ? 'fd-btn--accent' : '')
+    + (sysFix.length ? btn(`Fix system PATH (${sysFix.length})`, 'data-act="pathFixSystem"', fixable.length ? '' : 'fd-btn--accent') : '')
     + more([['Undo the last fix', 'pathUndo'], ['Edit environment variables', 'tool', 'env']]);
   const top = head('PATH doctor', 'Finds PATH entries that point to folders that no longer exist or repeat an earlier one, and command links an update broke. It edits only your user PATH, and saves the old value first so you can put it back.', cmds);
   if (p.error) return top + infobar('critical', 'PATH couldn\'t be read', esc(p.error));
@@ -601,18 +644,36 @@ R.path = async () => {
   const brow = l => `<div class="item">${ico('link', 't-caution')}<span class="item__main"><span class="mono break">${esc(l.link)}</span><small class="break">Points to ${esc(l.target)}, which is gone. Reinstall the package with winget (winget install --id &lt;id&gt; --force) to bring the link back.</small></span></div>`;
   const group = (title, sub, rows, empty) => `<section class="fd-card group"><div class="group__head"><div class="group__title"><h2 class="fd-body-strong">${esc(title)}</h2><small>${esc(sub)}</small></div></div>${rows || `<div class="item"><span class="muted">${esc(empty)}</span></div>`}</section>`;
   const all = p.entries.map(e => `<div class="row"><span class="small muted nowrap" style="width:72px">${e.scope === 'Machine' ? 'System' : 'User'} ${e.index + 1}</span><span class="mono break grow ${e.problem !== 'None' ? 't-caution' : ''}">${esc(e.raw || '(empty)')}</span></div>`).join('');
+  const whichBox = `<div class="item"><form class="item__main" style="flex-direction:row;align-items:center;gap:8px" data-sub="pathWhich"><input class="fd-textbox grow" id="path-cmd" data-fid="path-cmd" placeholder="Check any command on PATH, e.g. ffmpeg, rg, adb" value="${esc(S.pathCmd || '')}" spellcheck="false"><button class="fd-btn" type="submit">Check</button></form></div>${S.pathWhichHit === undefined ? '' : S.pathWhichHit ? crow(S.pathWhichHit) : `<div class="item"><span class="muted">${esc(S.pathCmd)} was not found on PATH.</span></div>`}`;
   return top + `<div class="status"><span class="fd-subtitle">${problems.length ? plural(problems.length, 'problem') : 'PATH looks clean'}</span>${p.backup ? `<span class="muted">Last fix saved the old PATH to ${esc(p.backup)}.</span>` : ''}</div><div class="notes">${S.bars.path || ''}</div>
     <div class="stack stack--12">${group('Problems', 'Missing folders slow down every command lookup a little; repeats just add noise.', problems.map(prow).join(''), 'No problems found.')}
-    ${group('Which copy runs', 'When two folders hold the same command, the first one in PATH wins.', p.commands.map(crow).join(''), 'None of the common developer commands are on PATH.')}
+    ${group('Which copy runs', 'When two folders hold the same command, the first one in PATH wins.', whichBox + p.commands.map(crow).join(''), 'None of the common developer commands are on PATH.')}
     ${p.broken.length ? group('winget command links', 'Links in WinGet\\Links that make tools like ffmpeg runnable from any terminal.', p.broken.map(brow).join(''), '') : ''}
     <details class="fd-expander"><summary><span>Every PATH entry, in the order Windows searches them</span><span class="fd-expander__chev"><i class="fd-i fd-i--12 fd-i-chevron-down" aria-hidden="true"></i></span></summary><div class="fd-expander__content"><div class="stack">${all}</div></div></details></div>`;
 };
 A.pathAgain = () => { S.pathState = null; S.bars.path = ''; render('path'); };
+A.pathWhich = async () => {
+  const cmd = ($('#path-cmd')?.value || '').trim();
+  S.pathCmd = cmd;
+  S.pathWhichHit = cmd ? await invoke('path_which', { command: cmd }).catch(() => null) : undefined;
+  render('path');
+};
 A.pathFix = async () => {
   const fix = S.pathState.entries.filter(e => e.fixable);
   if (!await ask('Remove these from your user PATH?', `<div class="stack mono small break" style="margin-bottom:12px">${fix.map(x => esc(x.raw || '(empty entry)')).join('<br>')}</div>The old PATH is saved first, and Undo the last fix puts it back. Open terminals keep the old PATH until you reopen them.`, 'Remove', 'Keep them')) return;
   try { await invoke('path_fix'); S.bars.path = infobar('success', 'User PATH fixed', `Removed ${plural(fix.length, 'entry', 'entries')}. Reopen terminals to pick it up.`); }
   catch (e) { S.bars.path = infobar('critical', 'PATH wasn\'t changed', esc(e)); }
+  S.pathState = null; render('path');
+};
+A.pathFixSystem = async () => {
+  const fix = S.pathState.entries.filter(e => e.scope === 'Machine' && e.problem !== 'None');
+  if (!await ask('Remove these from the system PATH?', `<div class="stack mono small break" style="margin-bottom:12px">${fix.map(x => esc(x.raw || '(empty entry)')).join('<br>')}</div>Windows asks for admin once, and the old system PATH is backed up first. Open terminals keep the old PATH until you reopen them.`, 'Remove', 'Keep them')) return;
+  try {
+    const b = await invoke('path_fix_system');
+    S.bars.path = infobar('success', 'System PATH fixed', `Removed ${plural(fix.length, 'entry', 'entries')}. Backup saved to ${esc(b)}.`);
+  } catch (e) {
+    S.bars.path = String(e) === 'declined' ? infobar('caution', 'Admin access was declined, so the system PATH wasn\'t changed.') : infobar('critical', 'PATH wasn\'t changed', esc(e));
+  }
   S.pathState = null; render('path');
 };
 A.pathUndo = async () => {
@@ -761,7 +822,15 @@ listen('cln-done', r => {
   if (r.error) bar += infobar('critical', 'The Windows items weren\'t cleaned', esc(r.error));
   S.bars.cleanup = bar; render('cleanup');
 });
-listen('repair-line', l => { S.rep.out.push(l); const o = $('#rep-out'); if (S.page === 'repair' && o) { render('repair').then(() => { const n = $('#rep-out'); if (n) n.scrollTop = n.scrollHeight; }); } });
+listen('repair-line', l => {
+  const first = S.rep.out.length === 0;
+  S.rep.out.push(l);
+  const o = $('#rep-out');
+  if (S.page === 'repair' && o) {
+    o.innerHTML = first ? formatRepairLine(l) : `${o.innerHTML}\n${formatRepairLine(l)}`;
+    o.scrollTop = o.scrollHeight;
+  }
+});
 listen('repair-phase', p => { S.rep.phase = p; render('repair'); });
 listen('repair-done', r => {
   S.rep.running = null;
@@ -776,6 +845,13 @@ listen('close-blocked', async reason => {
   if (await ask('Close Safe Toolbox?', esc(reason), 'Close anyway', 'Keep it open')) invoke('force_close');
 });
 window.addEventListener('focus', () => { if (S.settings?.accent === 'FollowWindows') applyAppearance(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'F5' || (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r')) {
+    e.preventDefault();
+    const refresh = { updates: 'updCheck', cleanup: 'clnScan', storage: 'bigFind', health: 'healthAgain', path: 'pathAgain', history: 'histRefresh' }[S.page];
+    if (refresh && A[refresh]) A[refresh]();
+  }
+});
 
 /* ---------------------------------------------------------------- start */
 (async () => {

@@ -63,7 +63,13 @@ pub fn describe_command(i: &UpdateItem) -> String {
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9]+").unwrap());
 const IGNORE: [&str; 10] = ["microsoft", "windows", "nvidia", "google", "desktop", "runtime", "edition", "shared", "framework", "tools"];
-const ALIASES: [(&str, &str); 2] = [("libreoffice", "soffice"), ("steelseries", "SteelSeriesGG")];
+const ALIASES: [(&str, &str); 5] = [
+    ("libreoffice", "soffice"),
+    ("steelseries", "SteelSeriesGG"),
+    ("terminal", "WindowsTerminal"),
+    ("7-zip", "7zFM"),
+    ("obs", "obs64"),
+];
 
 /// Open apps whose installer is about to run, so their windows can be saved and closed first.
 pub fn running_apps<'a>(items: impl IntoIterator<Item = &'a UpdateItem>, running: &[String]) -> Vec<String> {
