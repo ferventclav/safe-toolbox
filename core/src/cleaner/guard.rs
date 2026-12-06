@@ -288,7 +288,10 @@ mod tests {
     use std::fs;
 
     fn setup() -> (String, Guard) {
-        let t = std::env::temp_dir().join(format!("st-guard-{}", std::process::id())).to_string_lossy().into_owned();
+        // Tests run in parallel and each deletes its folder at the end, so each needs its own.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t = std::env::temp_dir().join(format!("st-guard-{}-{n}", std::process::id())).to_string_lossy().into_owned();
         for d in [r"root\cache\a", r"root\keep", r"root\tool\bin", r"outside"] {
             fs::create_dir_all(join(&t, d)).unwrap();
         }

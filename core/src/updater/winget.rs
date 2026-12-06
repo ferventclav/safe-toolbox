@@ -1,5 +1,6 @@
 //! winget: reads its fixed-width tables (it has no JSON output for upgrades) and judges how an upgrade went.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -190,6 +191,22 @@ pub fn upgrade_args(item: &UpdateItem, force: bool) -> Vec<String> {
     args
 }
 
+/// A tool that updates itself leaves winget's record at the version winget installed, so winget keeps offering a
+/// version the tool already has. On 7 Dec 2026 rustup was 1.29.3 while winget still offered 1.29.1 -> 1.29.3.
+fn already_has(row: &Row, cancel: &Cancel) -> bool {
+    if !row.id.eq_ignore_ascii_case("Rustlang.Rustup") {
+        return false;
+    }
+    let Some(rustup) = tools::rustup() else { return false };
+    let r = proc::run(&rustup, ["--version"], minutes(1), None, Some(cancel));
+    rustup_version(&r.output).is_some_and(|v| versions::compare(&v, &row.available) != Ordering::Less)
+}
+
+/// "1.29.3" from "rustup 1.29.3 (edbc831ce 2026-11-02)".
+fn rustup_version(output: &str) -> Option<String> {
+    output.lines().find_map(|l| l.trim().strip_prefix("rustup ")?.split_whitespace().next().map(str::to_string))
+}
+
 pub fn check(cancel: &Cancel) -> SourceResult {
     if !tools::has_winget() {
         return SourceResult::failed(
@@ -207,6 +224,9 @@ pub fn check(cancel: &Cancel) -> SourceResult {
     let mut seen = HashSet::new();
     // winget lists a package twice when it is installed in two scopes; one row per id keeps keys unique.
     for row in rows.into_iter().filter(|r| seen.insert(r.id.to_lowercase())) {
+        if already_has(&row, cancel) {
+            continue;
+        }
         let major = versions::is_major_jump(&row.version, &row.available);
         let name = row.name.trim_end_matches('…').trim().to_string();
         let mut item = UpdateItem::new(UpdateSource::Apps, &row.id, &name).versions(&row.version, &row.available);
@@ -238,6 +258,16 @@ pub fn check(cancel: &Cancel) -> SourceResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_rustups_own_version() {
+        let out = "rustup 1.29.3 (edbc831ce 2026-11-02)\ninfo: This is the version for the rustup toolchain manager, not the rustc compiler.\n";
+        assert_eq!(rustup_version(out).as_deref(), Some("1.29.3"));
+        assert_eq!(rustup_version("info: the currently active `rustc` version is `rustc 1.100.1`"), None);
+        // winget's 1.29.3 is no update for a rustup that is already 1.29.3.
+        assert_ne!(versions::compare("1.29.3", "1.29.3"), Ordering::Less);
+        assert_eq!(versions::compare("1.29.1", "1.29.3"), Ordering::Less);
+    }
 
     fn row(a: &str, b: &str, c: &str, d: &str, e: &str) -> String {
         format!("{a:<28}{b:<29}{c:<13}{d:<13}{e}\r\n")
