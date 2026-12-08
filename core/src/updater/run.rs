@@ -186,6 +186,9 @@ impl<'a> UpdateRun<'a> {
         self.settings = settings;
         self.summary.notes.extend(admin_notes);
         self.summary.notes.extend(user_notes);
+        if let Some(f) = self.stop.file.lock().unwrap().take() {
+            let _ = std::fs::remove_file(f);
+        }
         let mut items: Vec<UpdateItem> = admin.into_iter().chain(user).collect();
         items.sort_by_key(|i| order.iter().position(|k| *k == i.key()));
 
@@ -298,6 +301,7 @@ impl<'a> UpdateRun<'a> {
         let p = match worker::launch(&job_path) {
             Ok(p) => p,
             Err(e) => {
+                let _ = std::fs::remove_file(&job_path);
                 let declined = e == "declined";
                 for i in items.iter_mut() {
                     self.set(i, ItemStatus::Skipped, Some(if declined { "Skipped: admin access was declined" } else { "Skipped: the admin helper didn't start" }));
@@ -368,6 +372,14 @@ impl<'a> UpdateRun<'a> {
                 self.set(i, ItemStatus::Failed, Some("The admin helper stopped before finishing this one. The log has details."));
             }
         }
+        for _ in 0..20 {
+            if p.has_exited() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&job_path);
+        let _ = std::fs::remove_file(&job.progress_file);
     }
 
     fn retry_locally(&self, item: &mut UpdateItem) {
@@ -432,6 +444,23 @@ impl<'a> UpdateRun<'a> {
         let r = proc::run_simple(py, args, Duration::from_secs(minutes_ * 60));
         self.log_block(&format!("=== python {}", args.join(" ")), &r);
         r
+    }
+
+    /// Runs `pip install --dry-run --report -` for `specs` and logs a compact plan summary instead of full PyPI READMEs.
+    fn check_pip_plan(&self, py: &str, scope: Option<&str>, specs: &[String], picked: &HashSet<String>, before: &BTreeMap<String, (String, String)>) -> Option<Vec<String>> {
+        let mut dry = pip_install(scope, true);
+        dry.extend(["--dry-run", "--quiet", "--report", "-"].map(String::from));
+        dry.extend(specs.iter().cloned());
+        let r = proc::run_simple(py, &dry, minutes(10));
+        if let Some(planned) = PythonSource::parse_plan(&r.output) {
+            let list: Vec<String> = planned.iter().map(|(n, v)| format!("{n}=={v}")).collect();
+            self.log(&format!("=== python {} -> {} (exit {})", dry.join(" "), if list.is_empty() { "nothing to change".into() } else { list.join(", ") }, r.exit_code));
+            Some(PythonSource::risky_plan_changes(&planned, picked, before))
+        } else {
+            let tail = r.tail(8).join("\n");
+            self.log(&format!("=== python {}\n{}{}\nexit {}", dry.join(" "), tail, if tail.is_empty() { "" } else { "\n" }, r.exit_code));
+            None
+        }
     }
 
     fn run_python(&self, items: &mut [UpdateItem], idx: &[usize], stamp: &str, settings: &mut Settings, notes: &mut Vec<String>) {
@@ -519,39 +548,66 @@ impl<'a> UpdateRun<'a> {
                 }
                 continue;
             }
-            let specs: Vec<String> = batch.iter().map(|&k| format!("{}=={}", items[k].id, items[k].available)).collect();
+            let spec_of = |i: &UpdateItem| format!("{}=={}", i.id, i.available);
+            let specs: Vec<String> = batch.iter().map(|&k| spec_of(&items[k])).collect();
+            let picked: HashSet<String> = batch.iter().map(|&k| normalize(&items[k].id)).collect();
             // Look at the whole plan first: a dependency pulled along must not jump a major version or go backwards.
             self.say(USER, "Checking what the Python update would change…");
-            let mut dry = pip_install(scope.as_deref(), true);
-            dry.extend(["--dry-run", "--quiet", "--report", "-"].map(String::from));
-            dry.extend(specs.iter().cloned());
-            if let Some(planned) = PythonSource::parse_plan(&self.py(py, &dry, 10).output) {
-                let picked: HashSet<String> = batch.iter().map(|&k| normalize(&items[k].id)).collect();
-                let risky = PythonSource::risky_plan_changes(&planned, &picked, &before);
-                if !risky.is_empty() {
-                    let list = risky.join(", ");
-                    for &k in batch {
-                        self.set(&mut items[k], ItemStatus::Skipped, Some(&format!("Not installed: together these would also change {list}, which nobody picked (a major version or a downgrade).")));
+            let mut install_batch = batch.clone();
+            if let Some(risky) = self.check_pip_plan(py, scope.as_deref(), &specs, &picked, &before)
+                && !risky.is_empty() {
+                    let (kept, isolated) = isolate_risky_batch(batch, risky, &mut |k| {
+                        let single_picked = HashSet::from([normalize(&items[k].id)]);
+                        self.check_pip_plan(py, scope.as_deref(), &[spec_of(&items[k])], &single_picked, &before)
+                    });
+                    for (k, why) in isolated {
+                        let list = why.join(", ");
+                        self.set(&mut items[k], ItemStatus::Skipped, Some(&format!("Not installed: this would also change {list}, which nobody picked (a major version or a downgrade).")));
+                        notes.push(format!("Skipped {} because pip would also have changed {list}.", items[k].name));
                     }
-                    notes.push(format!("Some Python updates were skipped because pip would also have changed {list}."));
-                    continue;
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    if kept.len() < batch.len() {
+                        let safe_specs: Vec<String> = kept.iter().map(|&k| spec_of(&items[k])).collect();
+                        let safe_picked: HashSet<String> = kept.iter().map(|&k| normalize(&items[k].id)).collect();
+                        if let Some(comb_risky) = self.check_pip_plan(py, scope.as_deref(), &safe_specs, &safe_picked, &before)
+                            && !comb_risky.is_empty() {
+                                let list = comb_risky.join(", ");
+                                for &k in &kept {
+                                    self.set(&mut items[k], ItemStatus::Skipped, Some(&format!("Not installed: together these would also change {list}, which nobody picked (a major version or a downgrade).")));
+                                }
+                                notes.push(format!("Some Python updates were skipped because pip would also have changed {list}."));
+                                continue;
+                            }
+                    }
+                    install_batch = kept;
                 }
+            if self.stop.requested() {
+                for &k in &install_batch {
+                    self.stopped(&mut items[k]);
+                }
+                continue;
             }
+            let install_specs: Vec<String> = install_batch.iter().map(|&k| spec_of(&items[k])).collect();
             self.say(USER, "Updating Python packages…");
-            for &k in batch {
+            for &k in &install_batch {
                 self.set(&mut items[k], ItemStatus::Running, Some("Installing…"));
             }
             let mut args = pip_install(scope.as_deref(), true);
-            args.extend(specs.iter().cloned());
+            args.extend(install_specs);
             if self.py(py, &args, 40).ok() {
-                for &k in batch {
+                for &k in &install_batch {
                     self.set(&mut items[k], ItemStatus::Done, Some("Updated"));
                 }
             } else {
                 // One bad package should not hold back the rest.
-                for &k in batch {
+                for &k in &install_batch {
+                    if self.stopped(&mut items[k]) {
+                        continue;
+                    }
                     let mut one = pip_install(scope.as_deref(), true);
-                    one.push(format!("{}=={}", items[k].id, items[k].available));
+                    one.push(spec_of(&items[k]));
                     let r = self.py(py, &one, 20);
                     keep(&mut items[k], &r);
                     let msg = if r.ok() { "Updated".to_string() } else { format!("Didn't install: {}", r.last_line().unwrap_or_default()) };
@@ -652,6 +708,27 @@ fn playwright_chromium_installed() -> bool {
     std::fs::read_dir(root).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("chromium"))).unwrap_or(false)
 }
 
+/// Splits a pip batch that showed `batch_risky` changes into `(safe_to_keep, risky_per_item)`.
+/// When multiple packages were checked together, tests each alone so one risky package never blocks safe siblings.
+/// If every single item looked safe on its own, skips the combined batch with `batch_risky`.
+pub fn isolate_risky_batch(batch: &[usize], batch_risky: Vec<String>, single_check: &mut dyn FnMut(usize) -> Option<Vec<String>>) -> (Vec<usize>, Vec<(usize, Vec<String>)>) {
+    if batch.len() <= 1 {
+        return (Vec::new(), batch.iter().map(|&k| (k, batch_risky.clone())).collect());
+    }
+    let mut kept = Vec::new();
+    let mut isolated = Vec::new();
+    for &k in batch {
+        match single_check(k) {
+            Some(r) if !r.is_empty() => isolated.push((k, r)),
+            _ => kept.push(k),
+        }
+    }
+    if isolated.is_empty() {
+        return (Vec::new(), batch.iter().map(|&k| (k, batch_risky.clone())).collect());
+    }
+    (kept, isolated)
+}
+
 /// Puts packages back to a snapshot: the user-site file with --user, its "-env" twin without.
 pub fn restore_snapshot(user_snapshot: &str) -> ProcResult {
     let Some(py) = tools::python() else { return ProcResult::new(-1, "Python was not found", false) };
@@ -696,5 +773,20 @@ mod tests {
         assert!(wait_for_admin(&[admin("git", UpdateSource::Chocolatey)], false).contains(&UpdateSource::Scoop));
         assert!(wait_for_admin(&[admin("GitHub.cli", UpdateSource::Apps)], false).is_empty());
         assert!(wait_for_admin(&[admin("RustDesk.RustDesk", UpdateSource::Apps)], false).is_empty());
+    }
+
+    #[test]
+    fn risky_pip_package_is_isolated_from_safe_siblings() {
+        let batch = [0usize, 1, 2];
+        let (kept, skipped) = isolate_risky_batch(&batch, vec!["av 18 -> 19".into()], &mut |k| {
+            Some(if k == 1 { vec!["av 18 -> 19".into()] } else { Vec::new() })
+        });
+        assert_eq!(kept, [0, 2]);
+        assert_eq!(skipped, [(1, vec!["av 18 -> 19".into()])]);
+
+        // Combined conflict where every individual item passes stays blocked as a batch.
+        let (kept2, skipped2) = isolate_risky_batch(&batch, vec!["conflict".into()], &mut |_| Some(Vec::new()));
+        assert!(kept2.is_empty());
+        assert_eq!(skipped2.len(), 3);
     }
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{Frequency, ToolboxSettings, last_check_file, write_error};
 use crate::proc::Cancel;
 use crate::time::{Stamp, now};
-use crate::updater::model::{SourceResult, UpdateSource};
+use crate::updater::model::{ItemStatus, SourceResult, UpdateItem, UpdateSource};
 use crate::updater::policy::{PolicyContext, apply_all};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -112,9 +112,16 @@ fn check_updates(summary: &mut CheckSummary, cancel: &Cancel) {
     let mut items: Vec<_> = results.iter().flat_map(|r| r.items.iter().cloned()).collect();
     apply_all(&mut items, &PolicyContext::from(&settings, choco, crate::tools::rustup().is_some()));
     summary.updates_checked = true;
+    apply_update_items(summary, &items);
+    summary.failed_sources = results.iter().filter(|r| r.failed).filter_map(|r| r.source.map(|s| s.title().to_string())).collect();
+    settings.last_checked = Some(now());
+    settings.save();
+}
+
+pub fn apply_update_items(summary: &mut CheckSummary, items: &[UpdateItem]) {
     summary.updates = items
         .iter()
-        .filter(|i| !i.hidden && i.selectable && i.recommended)
+        .filter(|i| !i.hidden && i.selectable && i.recommended && i.status != ItemStatus::Done)
         .map(|i| UpdateFinding {
             source: i.source.title().into(),
             name: i.display_name(),
@@ -138,9 +145,36 @@ fn check_updates(summary: &mut CheckSummary, cancel: &Cancel) {
             }),
         })
         .collect();
-    summary.failed_sources = results.iter().filter(|r| r.failed).filter_map(|r| r.source.map(|s| s.title().to_string())).collect();
-    settings.last_checked = Some(now());
-    settings.save();
+}
+
+/// Refreshes cached update findings in `last-check.json` after in-app checks or updates without altering
+/// background check timestamps. Does nothing unless a background update check has run before.
+pub fn sync_app_updates(items: &[UpdateItem]) {
+    let Some(mut summary) = CheckSummary::load() else { return };
+    if !summary.updates_checked {
+        return;
+    }
+    apply_update_items(&mut summary, items);
+    if let Some((total, free)) = crate::disk::system_drive_usage() {
+        summary.total_bytes = total;
+        summary.free_bytes = free;
+    }
+    summary.save();
+}
+
+/// Refreshes cached cleanable size and drive space in `last-check.json` after in-app scans or cleans without
+/// altering background check timestamps. Does nothing unless a background cleanup check has run before.
+pub fn sync_app_cleanup(cleanable: u64) {
+    let Some(mut summary) = CheckSummary::load() else { return };
+    if !summary.cleanup_checked {
+        return;
+    }
+    summary.cleanable = cleanable;
+    if let Some((total, free)) = crate::disk::system_drive_usage() {
+        summary.total_bytes = total;
+        summary.free_bytes = free;
+    }
+    summary.save();
 }
 
 fn scan_cleanup(summary: &mut CheckSummary, toolbox: &ToolboxSettings, cancel: &Cancel) {
@@ -209,5 +243,20 @@ mod tests {
         let (title, body) = notification(&full, &s, false, true).unwrap();
         assert_eq!(title, "C: is getting full");
         assert!(body.contains("can be freed safely"));
+    }
+
+    #[test]
+    fn apply_update_items_excludes_done_items() {
+        let mut done = UpdateItem::new(UpdateSource::Apps, "Git.Git", "Git").versions("2.4", "2.5");
+        done.selectable = true;
+        done.recommended = true;
+        done.status = ItemStatus::Done;
+        let mut pending = UpdateItem::new(UpdateSource::Python, "pypdf", "pypdf").versions("5.0", "5.1");
+        pending.selectable = true;
+        pending.recommended = true;
+        let mut s = CheckSummary::default();
+        apply_update_items(&mut s, &[done, pending]);
+        assert_eq!(s.updates.len(), 1);
+        assert_eq!(s.updates[0].name, "pypdf");
     }
 }

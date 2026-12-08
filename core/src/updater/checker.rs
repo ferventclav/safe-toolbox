@@ -61,7 +61,7 @@ pub fn describe_command(i: &UpdateItem) -> String {
     }
 }
 
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9]+").unwrap());
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*").unwrap());
 const IGNORE: [&str; 10] = ["microsoft", "windows", "nvidia", "google", "desktop", "runtime", "edition", "shared", "framework", "tools"];
 const ALIASES: [(&str, &str); 5] = [
     ("libreoffice", "soffice"),
@@ -75,8 +75,12 @@ const ALIASES: [(&str, &str); 5] = [
 pub fn running_apps<'a>(items: impl IntoIterator<Item = &'a UpdateItem>, running: &[String]) -> Vec<String> {
     let mut open: Vec<String> = Vec::new();
     for i in items.into_iter().filter(|i| i.source == UpdateSource::Apps) {
-        for word in TOKEN.find_iter(&i.name).map(|m| m.as_str()).filter(|w| w.len() >= 4 && !IGNORE.iter().any(|x| x.eq_ignore_ascii_case(w))) {
-            let probe = ALIASES.iter().find(|(k, _)| k.eq_ignore_ascii_case(word)).map(|(_, v)| *v).unwrap_or(word).to_lowercase();
+        for word in TOKEN.find_iter(&i.name).map(|m| m.as_str()).filter(|w| !IGNORE.iter().any(|x| x.eq_ignore_ascii_case(w))) {
+            let alias = ALIASES.iter().find(|(k, _)| k.eq_ignore_ascii_case(word)).map(|(_, v)| *v);
+            if alias.is_none() && (word.len() < 4 || word.chars().all(|c| c.is_ascii_digit())) {
+                continue;
+            }
+            let probe = alias.unwrap_or(word).to_lowercase();
             if running.iter().any(|p| p.to_lowercase().starts_with(&probe)) {
                 if !open.contains(&i.name) {
                     open.push(i.name.clone());
@@ -109,9 +113,13 @@ mod tests {
             UpdateItem::new(UpdateSource::Apps, "TheDocumentFoundation.LibreOffice", "LibreOffice 25.8"),
             UpdateItem::new(UpdateSource::Apps, "Microsoft.Teams", "Microsoft Teams"),
             UpdateItem::new(UpdateSource::Apps, "Google.Chrome", "Google Chrome"),
+            UpdateItem::new(UpdateSource::Apps, "7zip.7zip", "7-Zip 24.09 (x64)"),
+            UpdateItem::new(UpdateSource::Apps, "OBSProject.OBSStudio", "OBS Studio"),
         ];
         let running = vec!["soffice".to_string(), "explorer".to_string()];
         assert_eq!(running_apps(&items, &running), ["LibreOffice 25.8"]);
         assert!(running_apps(&items, &["chrome".to_string()]).contains(&"Google Chrome".to_string()));
+        assert_eq!(running_apps(&items, &["7zFM".to_string()]), ["7-Zip 24.09 (x64)"]);
+        assert_eq!(running_apps(&items, &["obs64".to_string()]), ["OBS Studio"]);
     }
 }

@@ -37,7 +37,7 @@ pub fn task_frequency(s: &ToolboxSettings) -> Option<Frequency> {
 }
 
 /// The task XML. Weekly runs on Sunday; both start at 12:30 with up to 30 minutes of random delay.
-pub fn build_xml(exe: &str, frequency: Frequency, now: NaiveDateTime, user_id: Option<&str>) -> String {
+pub fn build_xml_for(exe: &str, frequency: Frequency, now: NaiveDateTime, user_id: Option<&str>, require_network: bool) -> String {
     let user = user_id.map(str::to_string).or_else(crate::tools::current_user_sid).unwrap_or_default();
     let mut start = now.date().and_hms_opt(12, 30, 0).unwrap();
     if start <= now {
@@ -78,7 +78,7 @@ pub fn build_xml(exe: &str, frequency: Frequency, now: NaiveDateTime, user_id: O
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <RunOnlyIfNetworkAvailable>{require_network}</RunOnlyIfNetworkAvailable>
     <IdleSettings>
       <StopOnIdleEnd>false</StopOnIdleEnd>
       <RestartOnIdle>false</RestartOnIdle>
@@ -108,6 +108,10 @@ pub fn build_xml(exe: &str, frequency: Frequency, now: NaiveDateTime, user_id: O
     )
 }
 
+pub fn build_xml(exe: &str, frequency: Frequency, now: NaiveDateTime, user_id: Option<&str>) -> String {
+    build_xml_for(exe, frequency, now, user_id, true)
+}
+
 fn schtasks(args: &[&str]) -> (i32, String) {
     let exe = crate::tools::system_dir().join("schtasks.exe");
     let r = crate::proc::run_simple(&exe.to_string_lossy(), args, Duration::from_secs(30));
@@ -118,7 +122,7 @@ fn schtasks(args: &[&str]) -> (i32, String) {
 pub fn sync(s: &ToolboxSettings, exe: &str) -> Option<String> {
     let Some(f) = task_frequency(s) else { return if exists() { remove() } else { None } };
     let file = jobs().join("task.xml");
-    let xml = build_xml(exe, f, Local::now().naive_local(), None);
+    let xml = build_xml_for(exe, f, Local::now().naive_local(), None, s.update_check != Frequency::Off);
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
     if let Err(e) = std::fs::write(&file, bytes) {
@@ -152,18 +156,20 @@ pub fn parse_registered(xml: &str) -> (Option<String>, bool) {
     ((!command.is_empty()).then_some(command), false)
 }
 
-/// Brings an existing task up to date when this exe owns it, or when the exe it names is gone. A copy run from
-/// somewhere else leaves a working task alone. Returns an error message, or None.
+/// Brings an existing or missing task up to date when checks are enabled, preserving a valid task owned
+/// by another live copy of this exe. Returns an error message, or None.
 pub fn repair(s: &ToolboxSettings, exe: &str) -> Option<String> {
     task_frequency(s)?;
     let (code, xml) = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]);
     if code != 0 {
-        return None;
+        return sync(s, exe);
     }
     let (registered, current) = parse_registered(&xml);
     let mine = registered.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(exe));
     let gone = registered.as_deref().is_none_or(|r| !std::path::Path::new(r).exists());
-    if (mine && !current) || (!mine && gone) { sync(s, exe) } else { None }
+    let net_wanted = if s.update_check != Frequency::Off { "true" } else { "false" };
+    let net_mismatch = element(&xml, "RunOnlyIfNetworkAvailable") != net_wanted;
+    if (mine && (!current || net_mismatch)) || (!mine && gone) { sync(s, exe) } else { None }
 }
 
 static CSV_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)""#).unwrap());
@@ -214,6 +220,8 @@ mod tests {
         }
         assert!(element(&xml, "Command").to_lowercase().ends_with("conhost.exe"));
         assert_eq!(element(&xml, "Arguments"), "--headless cmd.exe /d /c \"set \"__COMPAT_LAYER=RunAsInvoker\"&\"C:\\Apps\\Safe Toolbox\\safe-toolbox.exe\" --background\"");
+        let offline = build_xml_for(r"C:\Apps\Safe Toolbox\safe-toolbox.exe", Frequency::Weekly, at("2026-11-06 23:00"), Some("S-1-5-21-1"), false);
+        assert_eq!(element(&offline, "RunOnlyIfNetworkAvailable"), "false");
     }
 
     #[test]

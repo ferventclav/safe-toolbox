@@ -37,7 +37,7 @@ A short look at what established tools clean, to find gaps worth filling:
 
 | Addition | Common | Size | Regenerable (source) | One line |
 |---|---|---|---|---|
-| Brave, Opera / Opera GX, Slack, Teams (new), Spotify, Cursor, Windsurf web and GPU caches | yes | 100 MB to 1 GB+ each | Chromium recreates its HTTP, code and GPU caches ([Chromium disk cache](https://www.chromium.org/developers/design-documents/network-stack/disk-cache/)); Microsoft documents clearing the new Teams cache ([Learn](https://learn.microsoft.com/troubleshoot/microsoftteams/teams-administration/clear-teams-cache)) | "Web and GPU cache folders; logins and settings stay." |
+| Brave, Opera / Opera GX, Slack, Teams (new), Spotify, Cursor, Windsurf, Epic Games Preview (`com.epicgames.eglv2`), Vortex web and GPU caches | yes | 100 MB to 1 GB+ each | Chromium recreates its HTTP, code and GPU caches ([Chromium disk cache](https://www.chromium.org/developers/design-documents/network-stack/disk-cache/)); Microsoft documents clearing the new Teams cache ([Learn](https://learn.microsoft.com/troubleshoot/microsoftteams/teams-administration/clear-teams-cache)) | "Web and GPU cache folders; logins and settings stay." |
 | Firefox disk cache (`cache2` in the Local profile folder) | yes | up to about 1 GB | Firefox keeps the cache apart from personal data and rebuilds it ([profiles](https://support.mozilla.org/kb/profiles-where-firefox-stores-user-data), [clear cache](https://support.mozilla.org/kb/how-clear-firefox-cache)) | "Firefox's web cache; pages load a bit slower once." |
 | NVIDIA manual-install copies in `C:\NVIDIA\DisplayDriver\<version>` | yes, for anyone who installs drivers from nvidia.com | about 1 GB per version | Only used during setup; running the downloaded installer again recreates them ([TweakGuides](https://xjdhdr.gitlab.io/tweakguides/system_guides/NVFORCE/NVFORCE_4.xhtml)) | "Unpacked copies of NVIDIA drivers that are already installed." |
 | "Windows storage settings" in the overflow menu | n/a | n/a | n/a | One click to Settings > System > Storage. |
@@ -88,8 +88,8 @@ clearing the app caches it never sees. `reference/engine.py` (commit d39bc01) an
 
 - **File-based categories are the app's own rules**, so the guard checks every path and sizes
   are real: thumbnail cache, the `INetCache\IE` buckets, user error reports, old text logs in
-  `Windows\Logs` and `System32\LogFiles` (files only, folders stay, `MeasuredBoot` and
-  `SystemRestore` skipped), `SystemTemp`, WDF and HiveUpload, Feedback Hub and diagnostic data
+  `Windows\Logs` and `System32\LogFiles` (files only, folders stay, `MeasuredBoot`,
+  `SystemRestore` and `waasmedic` skipped), `SystemTemp`, WDF and HiveUpload, Feedback Hub and diagnostic data
   archives, RetailDemo content, Defender's `LocalCopy` and `Support` files, old setup logs in
   `C:\Windows` and `*.CHK` files in `C:\FOUND.000` to `.009`. The new folders are allowed
   roots, so each root itself is never deleted.

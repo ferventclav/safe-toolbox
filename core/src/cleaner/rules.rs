@@ -473,9 +473,10 @@ pub fn old_files(base: &str, days: f64, skip_dirs: &[&str]) -> Vec<String> {
 fn win_logs(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
     let (w, pd) = (&K.windows, &K.program_data);
     let mut out = Vec::new();
-    // Measured-boot logs back TPM health checks and SystemRestore logs explain restore points: kept to be safe.
+    // Measured-boot logs back TPM health checks, SystemRestore logs explain restore points, and waasmedic ETL logs
+    // are ACL-protected by SYSTEM without admin file-delete inheritance.
     for b in [join(w, "Logs"), join(w, r"System32\LogFiles")] {
-        out.extend(old_files(&b, 7.0, &["MeasuredBoot", "SystemRestore"]).into_iter().map(|p| Item::labelled(&p, rel(w, &p))));
+        out.extend(old_files(&b, 7.0, &["MeasuredBoot", "SystemRestore", "waasmedic"]).into_iter().map(|p| Item::labelled(&p, rel(w, &p))));
     }
     for b in [join(w, "SystemTemp"), join(pd, r"Microsoft\WDF"), join(pd, r"Microsoft\Windows\HiveUpload")] {
         out.extend(g(&[&b, "*"]).into_iter().filter(|e| idle_days(e, true) > 7.0).map(Item::path));
@@ -586,6 +587,8 @@ pub const APPS: &[App] = &[
     App("Cursor", &[r"{R}\Cursor"], &["cursor.exe"], &[r"{L}\Programs\cursor"]),
     App("Windsurf", &[r"{R}\Windsurf"], &["windsurf.exe"], &[r"{L}\Programs\Windsurf"]),
     App("Firefox", &[r"{L}\Mozilla\Firefox\Profiles", r"{L}\Packages\Mozilla.Firefox_*\LocalCache\Local\Mozilla\Firefox\Profiles"], &["firefox.exe"], &[]),
+    App("Epic Games Preview", &[r"{L}\com.epicgames.eglv2"], &["epicgameslauncher.exe", "epicwebhelper.exe"], &[r"{L}\Epic Games\Launcher"]),
+    App("Vortex", &[r"{R}\Vortex"], &["vortex.exe"], &[]),
 ];
 
 pub const LAUNCHERS: &[Launcher] = &[
@@ -690,6 +693,19 @@ mod tests {
         assert_eq!(found, [r"Default\Cache", r"Default\Code Cache", r"Default\Service Worker\CacheStorage"]);
         let old: Vec<String> = old_versions(&join(&t, "v"), &[]).iter().map(|p| file_name(p).to_string()).collect();
         assert_eq!(old, ["1.2.3"]);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn old_files_skips_protected_log_subfolders() {
+        let t = std::env::temp_dir().join(format!("st-oldfiles-{}", std::process::id())).to_string_lossy().into_owned();
+        let _ = fs::remove_dir_all(&t);
+        for d in ["CBS", "MeasuredBoot", "SystemRestore", "waasmedic"] {
+            fs::create_dir_all(join(&t, d)).unwrap();
+            fs::write(join(&t, &format!(r"{d}\a.log")), b"x").unwrap();
+        }
+        let found: Vec<String> = old_files(&t, -1.0, &["MeasuredBoot", "SystemRestore", "waasmedic"]).iter().map(|p| rel(&t, p)).collect();
+        assert_eq!(found, [r"CBS\a.log"]);
         let _ = fs::remove_dir_all(&t);
     }
 }

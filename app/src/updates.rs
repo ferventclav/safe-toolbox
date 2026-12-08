@@ -144,7 +144,7 @@ pub fn upd_check(app: AppHandle) {
             emit(&a);
         });
         let warnings = preflight::warnings();
-        {
+        let snapshot = {
             let st = app.state::<AppState>();
             let mut u = st.upd.lock().unwrap();
             u.checking = false;
@@ -152,18 +152,24 @@ pub fn upd_check(app: AppHandle) {
             let s = u.settings();
             s.last_checked = Some(toolbox_core::time::now());
             s.save();
-        }
+            u.items.clone()
+        };
+        toolbox_core::toolbox::background::sync_app_updates(&snapshot);
         emit(&app);
     });
 }
 
 fn with_item(app: &AppHandle, key: &str, f: impl FnOnce(&mut Upd, UpdateItem)) {
     let st = app.state::<AppState>();
-    {
+    let snapshot = {
         let mut u = st.upd.lock().unwrap();
         let Some(item) = u.items.iter().find(|i| i.key() == key).cloned() else { return };
         f(&mut u, item);
         u.reapply();
+        u.checked().then(|| u.items.clone())
+    };
+    if let Some(items) = snapshot {
+        toolbox_core::toolbox::background::sync_app_updates(&items);
     }
     emit(app);
 }
@@ -210,7 +216,7 @@ pub fn upd_skip(app: AppHandle, key: String) {
 #[tauri::command]
 pub fn upd_unhide_all(app: AppHandle) -> usize {
     let st = app.state::<AppState>();
-    let n = {
+    let (n, snapshot) = {
         let mut u = st.upd.lock().unwrap();
         let s = u.settings();
         let n = s.ignored.len() + s.skipped.len();
@@ -218,8 +224,11 @@ pub fn upd_unhide_all(app: AppHandle) -> usize {
         s.skipped.clear();
         s.save();
         u.reapply();
-        n
+        (n, u.checked().then(|| u.items.clone()))
     };
+    if let Some(items) = snapshot {
+        toolbox_core::toolbox::background::sync_app_updates(&items);
+    }
     emit(&app);
     n
 }
@@ -227,11 +236,15 @@ pub fn upd_unhide_all(app: AppHandle) -> usize {
 #[tauri::command]
 pub fn upd_majors(app: AppHandle, on: bool) {
     let st = app.state::<AppState>();
-    {
+    let snapshot = {
         let mut u = st.upd.lock().unwrap();
         u.settings().include_majors = on;
         u.settings().save();
         u.reapply();
+        u.checked().then(|| u.items.clone())
+    };
+    if let Some(items) = snapshot {
+        toolbox_core::toolbox::background::sync_app_updates(&items);
     }
     emit(&app);
 }
@@ -281,7 +294,7 @@ pub fn upd_run(app: AppHandle, keys: Vec<String>) -> Result<(), String> {
         let (done, summary) = run.run(items);
         run.settings.save();
         let st = app.state::<AppState>();
-        {
+        let snapshot = {
             let mut u = st.upd.lock().unwrap();
             for d in done {
                 if let Some(x) = u.items.iter_mut().find(|x| x.key() == d.key()) {
@@ -291,6 +304,10 @@ pub fn upd_run(app: AppHandle, keys: Vec<String>) -> Result<(), String> {
             u.settings = Some(run.settings.clone());
             u.running = false;
             u.stop = None;
+            u.checked().then(|| u.items.clone())
+        };
+        if let Some(items) = snapshot {
+            toolbox_core::toolbox::background::sync_app_updates(&items);
         }
         st.set_busy(None);
         let _ = app.emit("upd-done", &summary);

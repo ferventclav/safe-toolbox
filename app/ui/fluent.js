@@ -80,6 +80,7 @@
       if (!once(menu)) return;
       menu.addEventListener('keydown', function (e) {
         var items = all(menu, '.fd-menu-item'), i = items.indexOf(document.activeElement), n = items.length;
+        if (!n) return;
         if (e.key === 'ArrowDown') { items[(i + 1) % n].focus(); e.preventDefault(); }
         if (e.key === 'ArrowUp') { items[(i - 1 + n) % n].focus(); e.preventDefault(); }
         if (e.key === 'Home') { items[0].focus(); e.preventDefault(); }

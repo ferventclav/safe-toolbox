@@ -162,19 +162,38 @@ pub fn fix_system_path_here(entries: &[PathEntry]) -> Result<String, String> {
     Ok(backup.to_string_lossy().into_owned())
 }
 
-/// Puts back a user PATH saved by fix_user_path.
+pub fn backup_scope(backup_file: &str) -> PathScope {
+    let name = Path::new(backup_file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if name.starts_with("system-path-backup-") { PathScope::Machine } else { PathScope::User }
+}
+
+/// Puts back a user or system PATH saved by fix_user_path or fix_system_path_here.
 pub fn restore(backup_file: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(backup_file).map_err(|e| e.to_string())?;
-    write_path(PathScope::User, text.trim())
+    write_path(backup_scope(backup_file), text.trim())
+}
+
+pub fn latest_backup_in(dir: &Path) -> Option<String> {
+    let stamp_key = |p: &str| {
+        let n = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let stamp = n.strip_prefix("system-path-backup-").or_else(|| n.strip_prefix("user-path-backup-")).unwrap_or(&n).to_string();
+        (stamp, n)
+    };
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .filter(|p| {
+            let n = Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            (n.starts_with("user-path-backup-") || n.starts_with("system-path-backup-")) && n.ends_with(".txt")
+        })
+        .collect();
+    files.sort_by_key(|p| stamp_key(p));
+    files.pop()
 }
 
 pub fn latest_backup() -> Option<String> {
-    let mut files: Vec<String> = std::fs::read_dir(exports()).ok()?.flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| {
-        let n = Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        n.starts_with("user-path-backup-") && n.ends_with(".txt")
-    }).collect();
-    files.sort();
-    files.pop()
+    latest_backup_in(&exports())
 }
 
 fn path_exts() -> Vec<String> {
@@ -345,5 +364,23 @@ mod tests {
         let exts = vec![".exe".to_string()];
         assert!(find_command("", &[r"C:\Windows"], &exts).is_none());
         assert!(find_command(r"C:\Windows\cmd.exe", &[r"C:\Windows"], &exts).is_none());
+    }
+
+    #[test]
+    fn latest_backup_picks_newest_across_user_and_system() {
+        let dir = std::env::temp_dir().join(format!("st-pathbak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("user-path-backup-20261112-144309.txt"), "u1").unwrap();
+        std::fs::write(dir.join("system-path-backup-20261127-001546.txt"), "m1").unwrap();
+        std::fs::write(dir.join("user-path-backup-20261126-100000.txt.restored"), "old").unwrap();
+        let best = latest_backup_in(&dir).unwrap();
+        assert!(best.ends_with("system-path-backup-20261127-001546.txt"));
+        assert_eq!(backup_scope(&best), PathScope::Machine);
+        std::fs::write(dir.join("user-path-backup-20261208-120000.txt"), "u2").unwrap();
+        let best2 = latest_backup_in(&dir).unwrap();
+        assert!(best2.ends_with("user-path-backup-20261208-120000.txt"));
+        assert_eq!(backup_scope(&best2), PathScope::User);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

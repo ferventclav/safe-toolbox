@@ -26,6 +26,25 @@ pub fn run_task(name: &str, output: &str) -> i32 {
             }
         };
     }
+    if name == "restore-system-path" {
+        return match super::path_doctor::latest_backup().filter(|b| super::path_doctor::backup_scope(b) == super::path_doctor::PathScope::Machine) {
+            Some(b) => match super::path_doctor::restore(&b) {
+                Ok(()) => {
+                    let _ = std::fs::rename(&b, format!("{b}.restored"));
+                    let _ = std::fs::write(output, format!("OK:{b}"));
+                    0
+                }
+                Err(e) => {
+                    let _ = std::fs::write(output, format!("ERR:{e}"));
+                    1
+                }
+            },
+            None => {
+                let _ = std::fs::write(output, "ERR:No system PATH backup was found.");
+                1
+            }
+        };
+    }
     let Some(s) = script(name) else {
         let _ = std::fs::write(output, format!("unknown task {name}"));
         return 2;

@@ -89,6 +89,13 @@ pub fn force_close(app: AppHandle) {
     if let Some(s) = st.upd.lock().unwrap_or_else(|e| e.into_inner()).stop_handle() {
         s.request();
     }
+    crate::cleanup::stop_active(&st);
+    if let Some(c) = st.repair_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        c.cancel();
+    }
+    if let Some((_, c)) = st.big_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        c.cancel();
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.close();
     }
@@ -289,6 +296,8 @@ pub fn repair_run(app: AppHandle, id: String) -> Result<(), String> {
     if st.repair_running.swap(true, Ordering::SeqCst) {
         return Err("A repair is already running.".into());
     }
+    let cancel = Cancel::new();
+    *st.repair_cancel.lock().unwrap() = Some(cancel.clone());
     st.set_busy(Some("A repair is still running, and its output would be lost."));
     std::thread::spawn(move || {
         let line = |l: &str| {
@@ -323,14 +332,16 @@ pub fn repair_run(app: AppHandle, id: String) -> Result<(), String> {
                         }
                         std::thread::sleep(Duration::from_millis(250));
                     }
+                    let _ = std::fs::remove_file(&log);
                     (ok, false)
                 }
             }
         } else {
             let _ = app.emit("repair-phase", "Running…");
-            (repairs::run(&r, &line, None), false)
+            (repairs::run(&r, &line, Some(&cancel)), false)
         };
         let st = app.state::<AppState>();
+        *st.repair_cancel.lock().unwrap() = None;
         st.repair_running.store(false, Ordering::SeqCst);
         st.set_busy(None);
         let _ = app.emit("repair-done", json!({ "id": r.id, "ok": ok, "declined": declined, "restart": ok && r.restart_after }));
@@ -348,10 +359,17 @@ pub async fn path_state() -> Result<Value, String> {
             .iter()
             .map(|h| json!({ "command": h.command, "runs": h.locations[0], "others": &h.locations[1..], "storeAlias": path_doctor::is_store_alias(&h.locations[0]) }))
             .collect();
+        let latest = path_doctor::latest_backup();
+        let backup_scope = latest.as_deref().map(|b| match path_doctor::backup_scope(b) {
+            path_doctor::PathScope::Machine => "Machine",
+            path_doctor::PathScope::User => "User",
+        });
+        let backup = latest.map(|b| Path::new(&b).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(b));
         json!({
             "entries": entries, "commands": commands, "broken": path_doctor::broken_winget_links(),
             "python": path_doctor::python_mismatch(),
-            "backup": path_doctor::latest_backup().map(|b| Path::new(&b).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(b)),
+            "backup": backup,
+            "backupScope": backup_scope,
         })
     })
     .await
@@ -393,6 +411,14 @@ pub async fn path_fix_system() -> Result<String, String> {
 pub async fn path_undo() -> Result<String, String> {
     blocking(|| {
         let b = path_doctor::latest_backup().ok_or("No PATH fix has been made from here yet.")?;
+        if path_doctor::backup_scope(&b) == path_doctor::PathScope::Machine && !is_elevated() {
+            let out = toolbox::admin_tasks::run_elevated("restore-system-path")?;
+            return if let Some(restored) = out.strip_prefix("OK:") {
+                Ok(restored.trim().to_string())
+            } else {
+                Err(out.strip_prefix("ERR:").unwrap_or(&out).trim().to_string())
+            };
+        }
         path_doctor::restore(&b)?;
         let _ = std::fs::rename(&b, format!("{b}.restored"));
         Ok(b)
@@ -404,23 +430,50 @@ pub async fn path_undo() -> Result<String, String> {
 
 #[tauri::command]
 pub async fn big_find(app: AppHandle, min_mb: u64, folder: Option<String>) -> Result<Value, String> {
-    blocking(move || {
+    static NEXT_BIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let run_id = NEXT_BIG.fetch_add(1, Ordering::Relaxed);
+    let cancel = Cancel::new();
+    {
+        let st = app.state::<AppState>();
+        if let Some((_, prev)) = st.big_cancel.lock().unwrap().replace((run_id, cancel.clone())) {
+            prev.cancel();
+        }
+    }
+    let a = app.clone();
+    let c = cancel.clone();
+    let res = blocking(move || {
         let last = std::sync::Mutex::new(std::time::Instant::now());
         let report = |dir: &str| {
             let mut l = last.lock().unwrap();
             if l.elapsed() > Duration::from_millis(150) {
                 *l = std::time::Instant::now();
-                let _ = app.emit("big-progress", dir.to_string());
+                let _ = a.emit("big-progress", dir.to_string());
             }
         };
         let roots = match folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
             Some(f) if Path::new(f).is_dir() => vec![f.to_string()],
             _ => big_files::default_roots(),
         };
-        let files = big_files::find(&roots, min_mb * 1024 * 1024, 300, None, Some(&report));
-        json!({ "files": files, "downloads": toolbox_core::cleaner::paths::K.downloads(), "taken": toolbox_core::time::now() })
+        let files = big_files::find(&roots, min_mb * 1024 * 1024, 300, Some(&c), Some(&report));
+        json!({
+            "files": files, "downloads": toolbox_core::cleaner::paths::K.downloads(),
+            "taken": toolbox_core::time::now(), "cancelled": c.is_cancelled(),
+        })
     })
-    .await
+    .await;
+    let st = app.state::<AppState>();
+    let mut slot = st.big_cancel.lock().unwrap();
+    if slot.as_ref().is_some_and(|(id, _)| *id == run_id) {
+        *slot = None;
+    }
+    res
+}
+
+#[tauri::command]
+pub fn big_stop(st: State<AppState>) {
+    if let Some((_, c)) = st.big_cancel.lock().unwrap().as_ref() {
+        c.cancel();
+    }
 }
 
 #[tauri::command]

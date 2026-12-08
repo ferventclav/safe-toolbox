@@ -1,6 +1,6 @@
 //! scan() and clean() from the cleaner's reference, the delete that never follows links, and runs.csv.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
@@ -118,10 +118,17 @@ pub fn scan_rule(r: &mut Rule, ctx: &ScanContext, guard: &Guard, admin: bool) {
 
 /// A folder found by two rules is kept by the first one only, so totals are not counted twice.
 fn remove_duplicates(rules: &mut [Rule]) {
-    let mut seen = HashSet::new();
+    let mut seen: Vec<String> = Vec::new();
     for r in rules.iter_mut() {
         r.items.retain(|it| match it.path.as_deref().and_then(norm) {
-            Some(p) => seen.insert(p.to_lowercase()),
+            Some(p) => {
+                if seen.iter().any(|prev| paths::under_normalized(&p, prev)) {
+                    false
+                } else {
+                    seen.push(p);
+                    true
+                }
+            }
             None => true,
         });
     }
@@ -675,5 +682,20 @@ mod tests {
         assert_eq!(read_last(Some(&log)).unwrap().1, 4096);
         let _ = fs::remove_file(&log);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_and_nested_items_are_kept_once() {
+        use super::super::{Item, RuleGroup};
+        let mut r1 = Rule::new("r1", RuleGroup::Leftovers, "R1", "test", std::sync::Arc::new(|_, _| Vec::new()));
+        r1.items.push(Item::sized(r"C:\Temp\a", 100));
+        let mut r2 = Rule::new("r2", RuleGroup::Leftovers, "R2", "test", std::sync::Arc::new(|_, _| Vec::new()));
+        r2.items.push(Item::sized(r"c:\temp\A", 100));
+        r2.items.push(Item::sized(r"C:\Temp\a\child", 50));
+        r2.items.push(Item::sized(r"C:\Temp\ab", 25));
+        let mut list = vec![r1, r2];
+        remove_duplicates(&mut list);
+        assert_eq!(list[0].items.len(), 1);
+        assert_eq!(list[1].items.iter().filter_map(|i| i.path.as_deref()).collect::<Vec<_>>(), [r"C:\Temp\ab"]);
     }
 }

@@ -183,6 +183,7 @@ fn run_window(page: Option<String>) {
             pages::path_fix_system,
             pages::path_undo,
             pages::big_find,
+            pages::big_stop,
             pages::big_recycle,
             pages::applist_save,
             pages::applist_pick,

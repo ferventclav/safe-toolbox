@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
+use toolbox_core::proc::Cancel;
 use toolbox_core::toolbox::ToolboxSettings;
 
 use crate::cleanup::Cln;
@@ -17,6 +18,8 @@ pub struct AppState {
     pub force_close: AtomicBool,
     pub start_page: Mutex<Option<String>>,
     pub repair_running: AtomicBool,
+    pub repair_cancel: Mutex<Option<Cancel>>,
+    pub big_cancel: Mutex<Option<(u64, Cancel)>>,
 }
 
 impl AppState {
@@ -29,6 +32,8 @@ impl AppState {
             force_close: AtomicBool::new(false),
             start_page: Mutex::new(start_page),
             repair_running: AtomicBool::new(false),
+            repair_cancel: Mutex::new(None),
+            big_cancel: Mutex::new(None),
         }
     }
 

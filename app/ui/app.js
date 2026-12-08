@@ -259,6 +259,7 @@ const wuButtons = items => btn(`${ico('updates')}<span>Open Windows Update</span
   + (items.some(i => i.kind === 'Driver') ? btn('Optional updates', 'data-act="open" data-arg="ms-settings:windowsupdate-optionalupdates" title="Drivers are listed under Optional updates"') : '');
 function defaultWhy(i) {
   if (i.note) return i.note;
+  if (i.unsafeReason) return i.unsafeReason;
   if (i.kind === 'WindowsUpdate') return 'An update offered by Windows Update.';
   if (i.kind === 'Driver') return 'An optional driver offered by Windows Update.';
   return i.recommended ? 'Picked: a routine update within the same version family.' : 'Not picked by default.';
@@ -289,7 +290,7 @@ R.updates = () => {
   if (S.bars.updates) notes.push(S.bars.updates);
   const groups = u.sources.filter(s => !s.absent && (s.done || u.checking)).map(s => updGroup(s, u, matchUpd)).filter(Boolean).join('');
   const filteredHidden = hidden.filter(matchUpd);
-  const hiddenHtml = filteredHidden.length ? `<details class="fd-expander" style="margin-top:12px"><summary><span>Left out for safety (${filteredHidden.length}). These aren't listed above, so they can't be ticked by accident.</span><span class="fd-expander__chev"><i class="fd-i fd-i--12 fd-i-chevron-down" aria-hidden="true"></i></span></summary><div class="fd-expander__content"><div class="stack stack--12">${filteredHidden.map(i => `<div class="row row--top"><span class="grow"><span class="fd-body-strong">${esc(i.displayName)}</span> <span class="muted mono">${esc(ver(i))}</span><br><small class="muted">${esc(i.note || i.unsafeReason || i.badge || '')}</small></span>${i.ignoredByUser ? btn('Show again', `data-act="updShow" data-arg="${esc(i.key)}"`) : ''}</div>`).join('')}</div></div></details>` : '';
+  const hiddenHtml = filteredHidden.length ? `<details class="fd-expander" style="margin-top:12px"><summary><span>Left out for safety (${filteredHidden.length}). These aren't listed above, so they can't be ticked by accident.</span><span class="fd-expander__chev"><i class="fd-i fd-i--12 fd-i-chevron-down" aria-hidden="true"></i></span></summary><div class="fd-expander__content" style="padding:0">${filteredHidden.map(i => `<div class="item" role="option" aria-selected="${S.sel.updates === i.key}"><button class="item__main" type="button" data-act="updPick" data-arg="${esc(i.key)}"><span class="break">${esc(i.displayName)}</span><small class="mono">${esc(ver(i))}</small><small>${esc(i.note || i.unsafeReason || '')}</small></button><span class="item__end">${i.badge ? badge(i.badge, BADGE_TONE[i.badge] || 'neutral') : ''}${i.ignoredByUser ? btn('Show again', `data-act="updShow" data-arg="${esc(i.key)}"`) : ''}</span></div>`).join('')}</div></details>` : '';
   const filterBox = u.checked && (safe.length + hidden.length >= 4)
     ? `<input class="fd-textbox right" type="search" placeholder="Filter updates…" value="${esc(S.updFilter || '')}" data-inp="updFilter" data-fid="upd-filter" aria-label="Filter updates" style="min-width:200px">`
     : '';
@@ -345,6 +346,7 @@ function updDetails() {
     <dl class="facts">${f.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${k === 'Runs' ? v : esc(v)}</dd>`).join('')}<dt>What's new</dt><dd>${links}</dd></dl>
     ${wu && !i.hidden ? `<div class="cmds">${wuButtons([i])}</div>` : ''}
     ${i.output?.length ? `<h3 class="fd-body-strong">Last lines of output</h3><pre class="out mono" style="min-height:0;margin-top:8px">${esc(i.output.join('\n'))}</pre>` : ''}
+    ${i.hidden && i.ignoredByUser ? `<div class="stack" style="margin-top:16px">${btn('Show again', `data-act="updShow" data-arg="${esc(i.key)}"`)}</div>` : ''}
     ${isPending(i) ? `<div class="stack" style="margin-top:16px">${btn('Skip this version', `data-act="updSkip" data-arg="${esc(i.key)}" title="Hides ${esc(target(i))} only. The next version after it is listed again."`)}<small class="muted">Hides ${esc(target(i))} only. The next version after it is listed again.</small>
     ${btn('Don\'t show this update', `data-act="updHide" data-arg="${esc(i.key)}"`)}<small class="muted">Hides every version of it until you choose Show again in the left-out list.</small></div>` : ''}`;
 }
@@ -386,7 +388,7 @@ R.cleanup = () => {
   if (!c) return '';
   const dr = c.drive, used = dr ? 1 - dr.free / dr.total : 0;
   const sel = tickedRules(), total = tickedTotal(), unknown = sel.some(r => r.unknownSize);
-  const busy = c.scanning || c.cleaning || S.clnAdminBusy;
+  const busy = c.scanning || c.adminScanning || c.cleaning || S.clnAdminBusy;
   const cmds = [
     btn(`${ico('refresh')}<span>Rescan</span>`, `data-act="clnScan" ${busy ? 'disabled' : ''}`),
     btn(`${ico('protect')}<span>Protect a folder</span>`, `data-act="clnProtect" ${busy ? 'disabled' : ''}`),
@@ -398,7 +400,7 @@ R.cleanup = () => {
   const prog = S.clnProgress;
   let status = '';
   if (c.scanning) status = `Scanning… ${prog?.current || ''}`;
-  else if (S.clnAdminBusy) status = `Scanning Windows items… ${prog?.current || ''}`;
+  else if (c.adminScanning || S.clnAdminBusy) status = `Scanning Windows items… ${prog?.current || ''}`;
   else if (c.cleaning) status = `${S.clnPhase || 'Cleaning…'} ${prog?.current || ''}`;
   else if (c.scanned) status = `Found ${size(c.rules.filter(r => r.canClean).reduce((a, r) => a + r.total, 0))} in ${c.elapsed.toFixed(1)} s.`;
   const groups = c.groups.map(g => clnGroup(g, c.rules.filter(r => r.group === g.id), c)).join('');
@@ -420,10 +422,10 @@ function clnGroup(g, rules, c) {
       <button class="item__main" type="button" data-act="clnPick" data-arg="${esc(r.id)}"><span>${esc(r.title)}</span><small>${esc(why)}${r.skippedCount ? `  (${r.skippedCount} left alone)` : ''}</small></button>
       <span class="item__end small nowrap">${esc(sz)}</span></div>`;
   }).join('');
-  const admin = adminScan ? `<div class="item"><span class="item__main"><span>What Disk Cleanup's system-file mode clears. Scanning it needs admin.</span><small>Windows asks for admin once. Only Windows' own folders are scanned this way.</small></span><span class="item__end">${btn(`${ico('shield')}<span>Scan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Scan the Windows group with admin"`)}</span></div>` : '';
+  const admin = adminScan ? `<div class="item"><span class="item__main"><span>What Disk Cleanup's system-file mode clears. Scanning it needs admin.</span><small>Windows asks for admin once. Only Windows' own folders are scanned this way.</small></span><span class="item__end">${btn(`${ico('shield')}<span>Scan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.adminScanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Scan the Windows group with admin"`)}</span></div>` : '';
   if (!rows && !admin) return '';
   const adminRescan = g.id === 'Windows' && !c.admin && rules.some(r => r.scannedElevated)
-    ? btn(`${ico('shield')}<span>Rescan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Rescan the Windows group with admin"`)
+    ? btn(`${ico('shield')}<span>Rescan with admin</span>`, `data-act="clnAdmin" ${c.scanning || c.adminScanning || c.cleaning || S.clnAdminBusy ? 'disabled' : ''} aria-label="Rescan the Windows group with admin"`)
     : '';
   return `<section class="fd-card group"><div class="group__head">${live.length ? check(allOn, `data-chg="clnGroup" data-arg="${g.id}" aria-label="Select everything in ${esc(g.title)}"`, '', c.cleaning) : ico(GROUP_ICON[g.id], 't-muted')}
     <div class="group__title"><h2 class="fd-body-strong">${esc(g.title)}</h2><small>${esc(g.blurb)}</small></div>${adminRescan}<span class="small nowrap muted">${live.length ? size(live.reduce((a, r) => a + r.total, 0)) : ''}</span></div>${rows}${admin}</section>`;
@@ -481,15 +483,16 @@ A.clnProtect = async () => {
 /* ================================================================ Big files */
 const KINDS = [['All', 'All files'], ['Video', 'Videos'], ['DiskImage', 'Disk images'], ['Archive', 'Archives'], ['Installer', 'Installers'], ['Audio', 'Audio'], ['AiModel', 'AI models'], ['Other', 'Other']];
 const KIND_ICON = { Video: 'video', DiskImage: 'disc', Archive: 'zip', Installer: 'download', Audio: 'music', AiModel: 'chip', Other: 'doc' };
-S.big = { min: 100, kind: 'All', files: null, busy: false, where: '', folder: null, filter: '' };
+S.big = { min: 100, kind: 'All', files: null, busy: false, stopping: false, cancelled: false, where: '', folder: null, filter: '' };
 R.storage = () => {
   const b = S.big;
-  if (b.files === null && !b.busy) A.bigFind();
+  if (b.files === null && !b.busy && !b.cancelled) A.bigFind();
   const sizes = [[50, '50 MB'], [100, '100 MB'], [500, '500 MB'], [1024, '1 GB']];
   const cmds = `<span class="muted">At least</span>${combo('bigMin', sizes.map(([v, l]) => [String(v), l]), String(b.min), 'Smallest size to list')}
     ${btn(`${ico('folder')}<span>Folder…</span>`, `data-act="bigFolder" ${b.busy ? 'disabled' : ''} title="Scan a specific folder or drive instead of your profile"`)}
     ${b.folder ? btn('Use profile', `data-act="bigProfile" ${b.busy ? 'disabled' : ''}`) : ''}
-    ${btn(`${ico('refresh')}<span>Find big files</span>`, `data-act="bigFind" ${b.busy ? 'disabled' : ''}`, 'fd-btn--accent')}
+    ${b.busy ? btn(`${ico('stop')}<span>${b.stopping ? 'Stopping…' : 'Stop'}</span>`, `data-act="bigStop" ${b.stopping ? 'disabled' : ''}`)
+      : btn(`${ico('refresh')}<span>Find big files</span>`, 'data-act="bigFind"', 'fd-btn--accent')}
     ${more([['Storage settings', 'open', 'ms-settings:storagesense'], ['Open the Recycle Bin', 'open', 'shell:RecycleBinFolder']])}`;
   const q = (b.filter || '').trim().toLowerCase();
   const matchQ = f => !q || f.name.toLowerCase().includes(q) || f.folder.toLowerCase().includes(q);
@@ -522,11 +525,15 @@ A.bigFilter = v => { S.big.filter = v; render('storage'); };
 A.bigFolder = async () => { const f = await invoke('pick_folder'); if (f) { S.big.folder = f; A.bigFind(); } };
 A.bigProfile = () => { S.big.folder = null; A.bigFind(); };
 A.bigFind = async () => {
-  const b = S.big; b.busy = true; b.where = ''; render('storage');
-  try { const r = await invoke('big_find', { minMb: b.min, folder: b.folder }); b.files = r.files; b.downloads = r.downloads; b.taken = r.taken; }
-  catch (e) { b.files = []; S.bars.storage = infobar('critical', 'The search stopped', esc(e)); }
-  b.busy = false; render('storage');
+  const b = S.big; b.busy = true; b.stopping = false; b.cancelled = false; b.where = ''; S.bars.storage = ''; render('storage');
+  try {
+    const r = await invoke('big_find', { minMb: b.min, folder: b.folder });
+    if (r.cancelled) { b.cancelled = true; if (b.files === null) b.files = []; S.bars.storage = infobar('info', 'Search stopped.'); }
+    else { b.files = r.files; b.downloads = r.downloads; b.taken = r.taken; }
+  } catch (e) { if (b.files === null) b.files = []; S.bars.storage = infobar('critical', 'The search stopped', esc(e)); }
+  b.busy = false; b.stopping = false; render('storage');
 };
+A.bigStop = () => { S.big.stopping = true; invoke('big_stop'); render('storage'); };
 A.bigRecycle = async path => {
   const f = S.big.files.find(x => x.path === path);
   if (!f) return;
@@ -681,8 +688,15 @@ A.pathFixSystem = async () => {
 A.pathUndo = async () => {
   const b = S.pathState?.backup;
   if (!b) return tell('Nothing to undo', 'No PATH fix has been made from here yet.');
-  if (!await ask('Put the old user PATH back?', `Restores the user PATH saved in ${esc(b)}.`, 'Restore')) return;
-  try { await invoke('path_undo'); S.bars.path = infobar('success', 'Old user PATH restored', 'Reopen terminals to pick it up.'); } catch (e) { S.bars.path = infobar('critical', 'PATH wasn\'t changed', esc(e)); }
+  const sys = S.pathState?.backupScope === 'Machine';
+  const msg = sys ? `Restores the system PATH saved in ${esc(b)}. Windows asks for admin once.` : `Restores the user PATH saved in ${esc(b)}.`;
+  if (!await ask(sys ? 'Put the old system PATH back?' : 'Put the old user PATH back?', msg, 'Restore')) return;
+  try {
+    await invoke('path_undo');
+    S.bars.path = infobar('success', sys ? 'Old system PATH restored' : 'Old user PATH restored', 'Reopen terminals to pick it up.');
+  } catch (e) {
+    S.bars.path = String(e) === 'declined' ? infobar('caution', 'Admin access was declined, so the system PATH wasn\'t restored.') : infobar('critical', 'PATH wasn\'t changed', esc(e));
+  }
   S.pathState = null; render('path');
 };
 
@@ -816,11 +830,14 @@ listen('cln-progress', p => { S.clnProgress = p; if (S.page === 'cleanup') rende
 listen('cln-phase', p => { S.clnPhase = p; });
 listen('cln-done', r => {
   S.clnStopping = false; S.clnPhase = ''; S.hist.runs = null;
-  const parts = [`${plural(r.items, 'item')} cleaned`].concat(r.stopped ? [`Stopped: ${r.stopped} not started`] : [], r.problems ? [`${r.problems} left alone`] : []);
-  const log = `<span>${btn('Open the log', 'data-act="tool" data-arg="clean-log"')}</span>`;
-  let bar = r.freed > 0 ? infobar('success', `Freed ${size(r.freed)} (measured on the drive)`, esc(parts.join('. ')) + '.' + (r.helper ? ' The Windows group needs another admin scan to show what\'s left.' : ''), log)
-    : infobar('info', 'Done. The drive\'s free space did not grow measurably.', esc(parts.join('. ')) + '.', log);
-  if (r.declined) bar += infobar('caution', 'Admin access was declined, so the Windows items were left alone.');
+  let bar = '';
+  if (r.items > 0) {
+    const parts = [`${plural(r.items, 'item')} cleaned`].concat(r.stopped ? [`Stopped: ${r.stopped} not started`] : [], r.problems ? [`${r.problems} left alone`] : []);
+    const log = `<span>${btn('Open the log', 'data-act="tool" data-arg="clean-log"')}</span>`;
+    bar = r.freed > 0 ? infobar('success', `Freed ${size(r.freed)} (measured on the drive)`, esc(parts.join('. ')) + '.' + (r.helper ? ' The Windows group needs another admin scan to show what\'s left.' : ''), log)
+      : infobar('info', 'Done. The drive\'s free space did not grow measurably.', esc(parts.join('. ')) + '.', log);
+  }
+  if (r.declined) bar += infobar('caution', r.items > 0 ? 'Admin access was declined, so the Windows items were left alone.' : 'Admin access was declined, so nothing was cleaned.');
   if (r.error) bar += infobar('critical', 'The Windows items weren\'t cleaned', esc(r.error));
   S.bars.cleanup = bar; render('cleanup');
 });

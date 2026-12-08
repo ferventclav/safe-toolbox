@@ -1,4 +1,4 @@
-"""Safe Updater tool check: runs before and after a Python update.
+"""Safe Toolbox tool check: runs before and after a Python update.
 
 Each check uses only what this PC already has. A missing library or model is SKIP, never FAIL, and nothing
 is downloaded. The app compares the runs: a check that passed before and fails after means the update broke
@@ -12,7 +12,7 @@ import sys
 from importlib.metadata import version
 
 sys.stdout.reconfigure(encoding="utf-8")
-work = os.path.join(os.environ.get("TEMP", "."), "safe-updater-check")
+work = os.path.join(os.environ.get("TEMP", "."), "safe-toolbox-check")
 os.makedirs(work, exist_ok=True)
 wav = sys.argv[1] if len(sys.argv) > 1 else ""
 results = []
@@ -38,13 +38,17 @@ def check(name, fn):
 
 
 def t_pymupdf():
-    need("fitz")
-    import fitz
-    doc = fitz.open()
+    if importlib.util.find_spec("pymupdf") is not None:
+        import pymupdf
+    elif importlib.util.find_spec("fitz") is not None:
+        import fitz as pymupdf
+    else:
+        raise Skip("pymupdf not installed")
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "check page")
     pdf = os.path.join(work, "t.pdf")
     doc.save(pdf)
-    d2 = fitz.open(pdf)
+    d2 = pymupdf.open(pdf)
     d2[0].get_pixmap(dpi=72).save(os.path.join(work, "t.png"))
     return f"{version('pymupdf')} text={d2[0].get_text().strip()!r}"
 
@@ -54,11 +58,15 @@ def t_pillow():
     from PIL import Image
     p = os.path.join(work, "p.png")
     Image.new("RGB", (40, 20), "white").save(p)
-    return f"{version('pillow')} size={Image.open(p).size}"
+    with Image.open(p) as im:
+        sz = im.size
+    return f"{version('pillow')} size={sz}"
 
 
 def t_pypdf():
-    need("pypdf", "fitz")
+    if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
+        raise Skip("pymupdf not installed")
+    need("pypdf")
     from pypdf import PdfReader
     return f"{version('pypdf')} pages={len(PdfReader(os.path.join(work, 't.pdf')).pages)}"
 

@@ -23,12 +23,27 @@ pub struct Cln {
     rules: Vec<Rule>,
     scanned: bool,
     scanning: bool,
+    admin_scanning: bool,
     cleaning: bool,
     elapsed: f64,
     admin: bool,
     guard_folders: usize,
     stop: Option<Cancel>,
     stop_file: Option<String>,
+}
+
+pub fn stop_active(st: &AppState) {
+    let c = st.cln.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = &c.stop {
+        s.cancel();
+    }
+    if let Some(f) = &c.stop_file {
+        let _ = std::fs::write(f, "stop");
+    }
+}
+
+fn cleanable_bytes(c: &Cln, s: &toolbox_core::toolbox::ToolboxSettings) -> u64 {
+    c.rules.iter().filter(|r| r.can_clean() && s.cleanup_tick(&r.id, r.default_checked)).map(Rule::total).sum()
 }
 
 fn group_id(g: RuleGroup) -> &'static str {
@@ -60,7 +75,7 @@ fn view(c: &Cln, st: &AppState) -> Value {
         .collect();
     let groups: Vec<Value> = RuleGroup::ORDER.iter().map(|&g| json!({ "id": group_id(g), "title": g.title(), "blurb": g.blurb(c.admin) })).collect();
     json!({
-        "scanned": c.scanned, "scanning": c.scanning, "cleaning": c.cleaning, "elapsed": c.elapsed, "admin": c.admin,
+        "scanned": c.scanned, "scanning": c.scanning, "adminScanning": c.admin_scanning, "cleaning": c.cleaning, "elapsed": c.elapsed, "admin": c.admin,
         "rules": rules, "groups": groups, "guardFolders": c.guard_folders,
         "kept": KEPT.iter().map(|(a, b)| json!({ "what": a, "why": b })).collect::<Vec<_>>(),
         "drive": toolbox_core::disk::system_drive_usage().map(|(t, f)| json!({ "total": t, "free": f })),
@@ -89,7 +104,7 @@ pub fn cln_scan(app: AppHandle) {
     {
         let st = app.state::<AppState>();
         let mut c = st.cln.lock().unwrap();
-        if c.scanning || c.cleaning {
+        if c.scanning || c.admin_scanning || c.cleaning {
             return;
         }
         c.scanning = true;
@@ -108,7 +123,7 @@ pub fn cln_scan(app: AppHandle) {
         let admin = is_elevated();
         let scan = engine::scan(admin, &report, None);
         let folders = GuardConfig::from_system().in_use.len();
-        {
+        let cleanable = {
             let st = app.state::<AppState>();
             let mut c = st.cln.lock().unwrap();
             c.rules = scan.rules;
@@ -117,7 +132,10 @@ pub fn cln_scan(app: AppHandle) {
             c.guard_folders = folders;
             c.scanned = true;
             c.scanning = false;
-        }
+            let s = st.settings.lock().unwrap().clone();
+            cleanable_bytes(&c, &s)
+        };
+        toolbox_core::toolbox::background::sync_app_cleanup(cleanable);
         emit(&app);
     });
 }
@@ -170,7 +188,13 @@ fn run_admin_job(mode: &str, rule_ids: Vec<String>, stop_file: Option<String>, u
     let job = AdminJob { mode: mode.into(), rule_ids, result_file: file("result"), progress_file: file("progress"), log_file: Some(engine::log_path()), stop_file, unmeasured };
     let job_path = jobs.join(format!("clean-job-{s}.json"));
     std::fs::write(&job_path, serde_json::to_string(&job).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let p = admin::launch(&job_path)?;
+    let p = match admin::launch(&job_path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&job_path);
+            return Err(e);
+        }
+    };
     let mut read = 0usize;
     loop {
         let exited = p.has_exited();
@@ -191,8 +215,9 @@ fn run_admin_job(mode: &str, rule_ids: Vec<String>, stop_file: Option<String>, u
     for f in [&job.progress_file, &job_path.to_string_lossy().into_owned()] {
         let _ = std::fs::remove_file(f);
     }
-    let r = admin::read_result(&job.result_file).ok_or("The admin helper didn't report back. Details may be in error.log.")?;
+    let res = admin::read_result(&job.result_file);
     let _ = std::fs::remove_file(&job.result_file);
+    let r = res.ok_or("The admin helper didn't report back. Details may be in error.log.")?;
     match &r.error {
         Some(e) => Err(e.clone()),
         None => Ok(r),
@@ -202,26 +227,51 @@ fn run_admin_job(mode: &str, rule_ids: Vec<String>, stop_file: Option<String>, u
 /// Sizes the Windows group with admin. Ok(message) or Err(reason); "declined" when the prompt was refused.
 #[tauri::command]
 pub async fn cln_scan_admin(app: AppHandle) -> Result<String, String> {
-    let mut ids: Vec<String> = app.state::<AppState>().cln.lock().unwrap().rules.iter().filter(|r| r.needs_admin).map(|r| r.id.clone()).collect();
+    let mut ids: Vec<String> = {
+        let st = app.state::<AppState>();
+        let mut c = st.cln.lock().unwrap();
+        if c.scanning || c.admin_scanning || c.cleaning {
+            return Err("Wait for the current scan or clean to finish.".into());
+        }
+        c.admin_scanning = true;
+        c.rules.iter().filter(|r| r.needs_admin).map(|r| r.id.clone()).collect()
+    };
+    emit(&app);
     if ids.is_empty() {
         ids = toolbox_core::cleaner::rules::build().into_iter().filter(|r| r.needs_admin).map(|r| r.id).collect();
     }
     let a = app.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || run_admin_job("scan", ids, None, false, &|d, t, c| progress(&a, d, t, c))).await.map_err(|e| e.to_string())??;
-    let total = {
-        let st = app.state::<AppState>();
-        let mut c = st.cln.lock().unwrap();
-        admin::apply(&r, &mut c.rules);
-        c.rules.iter().filter(|r| r.needs_admin && r.can_clean()).map(Rule::total).sum::<u64>()
+    let res = tauri::async_runtime::spawn_blocking(move || run_admin_job("scan", ids, None, false, &|d, t, c| progress(&a, d, t, c)))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|x| x);
+    let out = match res {
+        Ok(r) => {
+            let st = app.state::<AppState>();
+            let (total, cleanable) = {
+                let mut c = st.cln.lock().unwrap();
+                c.admin_scanning = false;
+                admin::apply(&r, &mut c.rules);
+                let total = c.rules.iter().filter(|r| r.needs_admin && r.can_clean()).map(Rule::total).sum::<u64>();
+                let s = st.settings.lock().unwrap().clone();
+                (total, cleanable_bytes(&c, &s))
+            };
+            toolbox_core::toolbox::background::sync_app_cleanup(cleanable);
+            Ok(format!("Windows group scanned: {} found.", toolbox_core::disk::format_size(total)))
+        }
+        Err(e) => {
+            app.state::<AppState>().cln.lock().unwrap().admin_scanning = false;
+            Err(e)
+        }
     };
     emit(&app);
-    Ok(format!("Windows group scanned: {} found.", toolbox_core::disk::format_size(total)))
+    out
 }
 
 #[tauri::command]
 pub fn cln_tick(app: AppHandle, ids: Vec<String>, on: bool) {
     let st = app.state::<AppState>();
-    {
+    let cleanable = {
         let c = st.cln.lock().unwrap();
         let mut s = st.settings.lock().unwrap();
         for id in &ids {
@@ -230,6 +280,10 @@ pub fn cln_tick(app: AppHandle, ids: Vec<String>, on: bool) {
             }
         }
         s.save();
+        c.scanned.then(|| cleanable_bytes(&c, &s))
+    };
+    if let Some(bytes) = cleanable {
+        toolbox_core::toolbox::background::sync_app_cleanup(bytes);
     }
     emit(&app);
 }
@@ -237,10 +291,15 @@ pub fn cln_tick(app: AppHandle, ids: Vec<String>, on: bool) {
 #[tauri::command]
 pub fn cln_forget_ticks(app: AppHandle) {
     let st = app.state::<AppState>();
-    {
+    let cleanable = {
+        let c = st.cln.lock().unwrap();
         let mut s = st.settings.lock().unwrap();
         s.cleanup_choices.clear();
         s.save();
+        c.scanned.then(|| cleanable_bytes(&c, &s))
+    };
+    if let Some(bytes) = cleanable {
+        toolbox_core::toolbox::background::sync_app_cleanup(bytes);
     }
     emit(&app);
 }
@@ -251,7 +310,7 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
     let elevated = is_elevated();
     let (mut local, helper, stop) = {
         let mut c = st.cln.lock().unwrap();
-        if c.scanning || c.cleaning {
+        if c.scanning || c.admin_scanning || c.cleaning {
             return Err("Wait for the scan to finish.".into());
         }
         let set: HashSet<&String> = ids.iter().collect();
@@ -344,7 +403,7 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
         };
         let mut scan = engine::scan(elevated, &report, None);
         let folders = GuardConfig::from_system().in_use.len();
-        {
+        let cleanable = {
             let mut c = st.cln.lock().unwrap();
             if !elevated {
                 // Keep any previously elevated Windows scan results, minus the items we just cleaned.
@@ -361,7 +420,10 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
             c.guard_folders = folders;
             c.scanned = true;
             c.scanning = false;
-        }
+            let s = st.settings.lock().unwrap().clone();
+            cleanable_bytes(&c, &s)
+        };
+        toolbox_core::toolbox::background::sync_app_cleanup(cleanable);
         emit(&app);
     });
     Ok(())
@@ -370,13 +432,7 @@ pub fn cln_clean(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
 /// Stops after the item in progress, here and in the admin helper.
 #[tauri::command]
 pub fn cln_stop(st: State<AppState>) {
-    let c = st.cln.lock().unwrap();
-    if let Some(s) = &c.stop {
-        s.cancel();
-    }
-    if let Some(f) = &c.stop_file {
-        let _ = std::fs::write(f, "stop");
-    }
+    stop_active(&st);
 }
 
 /// Adds a folder to protect.txt. Err with a reason when the folder isn't there.
