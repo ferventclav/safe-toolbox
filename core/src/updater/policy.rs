@@ -268,6 +268,10 @@ pub fn hide_reason(item: &UpdateItem, ctx: &PolicyContext, claude_code_listed: b
     if item.source == UpdateSource::Apps && ctx.rustup_present && eq_ic(&item.id, "Rustlang.Rustup") {
         return r("Handled by rustup", "rustup updates itself in the Rust group. winget's record of it is out of date, and updating it through winget could clash with rustup.".into());
     }
+    if item.source == UpdateSource::Apps && eq_ic(&item.id, "Microsoft.Edge") {
+        // 18 Dec 2026: winget offered 159.0.4402.70, then refused it because "the install technology is different".
+        return r("Updates itself", "Edge keeps itself up to date. winget can't update the copy on this PC because it was installed a different way. To update it now, open Edge, then Settings, About Microsoft Edge.".into());
+    }
     if item.source == UpdateSource::Node && claude_code_listed && eq_ic(&item.id, "@anthropic-ai/claude-code") {
         return r("Handled by Claude Code", "This is Claude Code, which updates in its own group, so it isn't installed twice.".into());
     }
@@ -393,6 +397,20 @@ mod tests {
         let mut other = app("Some.App", "0.9.0", "1.0.0");
         apply(&mut other, &ctx, false);
         assert!(!other.hidden && other.badge.as_deref() == Some("Major"));
+    }
+
+    #[test]
+    fn edge_is_left_to_update_itself() {
+        // Include major versions must not bring it back.
+        let ctx = PolicyContext { include_majors: true, ..Default::default() };
+        let mut edge = app("Microsoft.Edge", "159.0.4402.55", "159.0.4402.70");
+        apply(&mut edge, &ctx, false);
+        assert!(edge.hidden && !edge.selected && !edge.recommended);
+        assert_eq!(edge.badge.as_deref(), Some("Updates itself"));
+        // Only the browser: another package whose id starts the same way still updates.
+        let mut other = app("Microsoft.EdgeWebView2Runtime", "159.0.4402.55", "159.0.4402.70");
+        apply(&mut other, &ctx, false);
+        assert!(!other.hidden && other.selected);
     }
 
     #[test]

@@ -86,6 +86,9 @@ a.fd-link{cursor:pointer}
 .item:hover{background:var(--subtle-fill-secondary)}
 .item__main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;cursor:default;text-align:left;padding:4px 0;color:inherit;background:none;border:0}
 .item__main small{color:var(--text-fill-secondary);font-size:12px;line-height:16px}
+.item__main .item__result{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.item__main .item__result.t-critical{color:var(--system-fill-critical)}
+.item__main .item__result.t-success{color:var(--system-fill-success)}
 .item__end{display:flex;align-items:center;gap:8px;flex:none;text-align:right}
 .item--off .item__main>span:first-child{color:var(--text-fill-disabled)}
 .fd-check>span:last-child{flex:none}

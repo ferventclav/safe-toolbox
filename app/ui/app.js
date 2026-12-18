@@ -318,11 +318,13 @@ function updGroup(s, u, matchUpd = () => true) {
   const rows = items.map(i => {
     const st = i.status !== 'Idle' ? (i.result || STATUS[i.status]) : '';
     const tone = i.status === 'Failed' ? 't-critical' : i.status === 'Done' ? 't-success' : 't-muted';
+    // Errors and other long results get their own line, cut to fit; Details has the full text.
+    const below = st && (i.status === 'Failed' || st.length > 32);
     const icon = i.status === 'Done' ? ico('check', 't-success') : i.status === 'Failed' ? ico('warn', 't-critical') : i.status === 'Running' ? ring('Installing') : '';
     return `<div class="item" role="option" aria-selected="${S.sel.updates === i.key}">
       ${i.selectable ? check(i.selected && isPending(i), `data-chg="updTick" data-arg="${esc(i.key)}" data-fid="t-${esc(i.key)}" aria-label="Update ${esc(i.displayName)}"`, '', !isPending(i) || u.running) : '<span class="slot" aria-hidden="true"></span>'}
-      <button class="item__main" type="button" data-act="updPick" data-arg="${esc(i.key)}"><span class="break">${esc(i.displayName)}</span><small class="mono">${esc(ver(i))}</small></button>
-      <span class="item__end">${i.badge ? badge(i.badge, BADGE_TONE[i.badge] || 'neutral') : ''}${st ? `<span class="small ${tone}">${esc(st)}</span>` : ''}${icon}</span></div>`;
+      <button class="item__main" type="button" data-act="updPick" data-arg="${esc(i.key)}"><span class="break">${esc(i.displayName)}</span><small class="mono">${esc(ver(i))}</small>${below ? `<small class="item__result ${tone}" title="${esc(st)}">${esc(st)}</small>` : ''}</button>
+      <span class="item__end">${i.badge ? badge(i.badge, BADGE_TONE[i.badge] || 'neutral') : ''}${st && !below ? `<span class="small ${tone}">${esc(st)}</span>` : ''}${icon}</span></div>`;
   }).join('');
   return `<section class="fd-card group"><div class="group__head">${pend.length ? check(allOn, `data-chg="updGroup" data-arg="${s.source}" aria-label="Select every update in ${esc(s.title)}"`, '', u.running) : '<span class="slot" aria-hidden="true"></span>'}
     <div class="group__title"><h2 class="fd-body-strong">${esc(s.title)}</h2><small class="${s.failed ? 't-caution' : ''}">${esc(status)}</small></div>${wu && items.length ? `<span class="cmds">${wuButtons(items)}</span>` : ''}${!s.done ? ring('Checking') : ''}</div>${rows}</section>`;
