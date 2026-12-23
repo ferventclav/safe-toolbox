@@ -294,8 +294,11 @@ R.updates = () => {
   const filterBox = u.checked && (safe.length + hidden.length >= 4)
     ? `<input class="fd-textbox right" type="search" placeholder="Filter updates…" value="${esc(S.updFilter || '')}" data-inp="updFilter" data-fid="upd-filter" aria-label="Filter updates" style="min-width:200px">`
     : '';
+  const empty = filter
+    ? filteredHidden.length ? '' : `<div class="empty">${ico('info')}<span>No updates match "${esc(S.updFilter)}".</span></div>`
+    : `<div class="loading">${ring()}<span>Checking apps, Windows, drivers and dev tools…</span></div>`;
   const body = u.checked || u.checking
-    ? `<div class="stack stack--12">${groups || (filter ? `<div class="empty">${ico('info')}<span>No updates match "${esc(S.updFilter)}".</span></div>` : `<div class="loading">${ring()}<span>Checking apps, Windows, drivers and dev tools…</span></div>`)}</div>${hiddenHtml}`
+    ? `<div class="stack stack--12">${groups || empty}</div>${hiddenHtml}`
     : `<div class="empty">${ico('info')}<span>Press Check again to look for updates.</span></div>`;
   return head('Updates', 'Apps, Windows, drivers and your dev tools, checked in one place. Only updates that are safe to install are listed; anything that could break something is left out, and the end of the list says why.', cmds)
     + `<div class="status"><span class="fd-subtitle">${esc(summary)}</span><span class="muted">${u.lastChecked ? `Checked ${esc(ago(u.lastChecked))}` : ''}${u.lastUpdated ? `, last updated ${esc(ago(u.lastUpdated))}` : ''}</span>${run && S.updStatus ? `<span class="muted">${esc(S.updStatus)}</span>` : ''}${filterBox}</div>`
@@ -655,7 +658,9 @@ R.path = async () => {
   const brow = l => `<div class="item">${ico('link', 't-caution')}<span class="item__main"><span class="mono break">${esc(l.link)}</span><small class="break">Points to ${esc(l.target)}, which is gone. Reinstall the package with winget (winget install --id &lt;id&gt; --force) to bring the link back.</small></span></div>`;
   const group = (title, sub, rows, empty) => `<section class="fd-card group"><div class="group__head"><div class="group__title"><h2 class="fd-body-strong">${esc(title)}</h2><small>${esc(sub)}</small></div></div>${rows || `<div class="item"><span class="muted">${esc(empty)}</span></div>`}</section>`;
   const all = p.entries.map(e => `<div class="row"><span class="small muted nowrap" style="width:72px">${e.scope === 'Machine' ? 'System' : 'User'} ${e.index + 1}</span><span class="mono break grow ${e.problem !== 'None' ? 't-caution' : ''}">${esc(e.raw || '(empty)')}</span></div>`).join('');
-  const whichBox = `<div class="item"><form class="item__main" style="flex-direction:row;align-items:center;gap:8px" data-sub="pathWhich"><input class="fd-textbox grow" id="path-cmd" data-fid="path-cmd" placeholder="Check any command on PATH, e.g. ffmpeg, rg, adb" value="${esc(S.pathCmd || '')}" spellcheck="false"><button class="fd-btn" type="submit">Check</button></form></div>${S.pathWhichHit === undefined ? '' : S.pathWhichHit ? crow(S.pathWhichHit) : `<div class="item"><span class="muted">${esc(S.pathCmd)} was not found on PATH.</span></div>`}`;
+  const whichResult = S.pathWhichError !== undefined ? infobar('critical', 'The command lookup failed', esc(S.pathWhichError))
+    : S.pathWhichHit === undefined ? '' : S.pathWhichHit ? crow(S.pathWhichHit) : `<div class="item"><span class="muted">${esc(S.pathCmd)} was not found on PATH.</span></div>`;
+  const whichBox = `<div class="item"><form class="item__main" style="flex-direction:row;align-items:center;gap:8px" data-sub="pathWhich"><input class="fd-textbox grow" id="path-cmd" data-fid="path-cmd" placeholder="Check any command on PATH, e.g. ffmpeg, rg, adb" value="${esc(S.pathCmd || '')}" spellcheck="false"><button class="fd-btn" type="submit">Check</button></form></div>${whichResult}`;
   return top + `<div class="status"><span class="fd-subtitle">${problems.length ? plural(problems.length, 'problem') : 'PATH looks clean'}</span>${p.backup ? `<span class="muted">Last fix saved the old PATH to ${esc(p.backup)}.</span>` : ''}</div><div class="notes">${S.bars.path || ''}${p.python ? pyMismatch(p.python) : ''}</div>
     <div class="stack stack--12">${group('Problems', 'Missing folders slow down every command lookup a little; repeats just add noise.', problems.map(prow).join(''), 'No problems found.')}
     ${group('Which copy runs', 'When two folders hold the same command, the first one in PATH wins.', whichBox + p.commands.map(crow).join(''), 'None of the common developer commands are on PATH.')}
@@ -666,7 +671,12 @@ A.pathAgain = () => { S.pathState = null; S.bars.path = ''; render('path'); };
 A.pathWhich = async () => {
   const cmd = ($('#path-cmd')?.value || '').trim();
   S.pathCmd = cmd;
-  S.pathWhichHit = cmd ? await invoke('path_which', { command: cmd }).catch(() => null) : undefined;
+  S.pathWhichError = undefined;
+  if (!cmd) S.pathWhichHit = undefined;
+  else {
+    try { S.pathWhichHit = await invoke('path_which', { command: cmd }); }
+    catch (e) { S.pathWhichHit = undefined; S.pathWhichError = String(e); }
+  }
   render('path');
 };
 A.pathFix = async () => {
@@ -868,7 +878,7 @@ listen('close-blocked', async reason => {
 window.addEventListener('focus', () => { if (S.settings?.accent === 'FollowWindows') applyAppearance(); });
 document.addEventListener('keydown', e => {
   if (e.key === 'F5' || (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r')) {
-    e.preventDefault();
+    e.preventDefault(); // on every page: a reload would lose a running repair's output
     const refresh = { updates: 'updCheck', cleanup: 'clnScan', storage: 'bigFind', health: 'healthAgain', path: 'pathAgain', history: 'histRefresh' }[S.page];
     if (refresh && A[refresh]) A[refresh]();
   }

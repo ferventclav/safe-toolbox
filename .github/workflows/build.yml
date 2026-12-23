@@ -54,6 +54,9 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
+      - name: Test the pages
+        run: node --test tests/app-ui.test.cjs
+
       - name: Test
         run: cargo test -p toolbox-core
 
