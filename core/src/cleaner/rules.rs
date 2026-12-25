@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
 use regex::Regex;
 
@@ -19,10 +20,11 @@ pub fn build() -> Vec<Rule> {
         Rule::new("updaters", Leftovers, "App update installers", "Installers apps downloaded for updates. They fetch a fresh one when needed.", f(updaters)),
         Rule::new("old-versions", Leftovers, "Old app versions", "Previous versions Discord, Wand and similar apps keep after updating.", f(squirrel)),
         Rule::new("claude-versions", Leftovers, "Old Claude Code versions", "Earlier Claude Code builds. The newest and any running one stay.", f(claude_versions)),
-        Rule::new("codex", Leftovers, "Old Codex runtimes", "Superseded Codex runtimes, an older CLI release and Codex's temp folder.", f(codex)),
+        Rule::new("codex", Leftovers, "Old Codex runtimes", "Superseded Codex runtimes, installers already used, an older CLI release and Codex's temp folder.", f(codex)),
         Rule::new("pkg-caches", Leftovers, "Package download caches", "npm, pip, uv, NuGet and Comfy Desktop download caches. They refill on the next install.", f(pkg_caches)),
     ];
     rules.extend(APPS.iter().map(app_rule));
+    rules.extend(WEB_VIEWS.iter().map(web_view_rule));
     rules.extend(LAUNCHERS.iter().map(launcher_rule));
     rules.extend([
         Rule::new("temp", Leftovers, "Old temp files", "Temp files, crash dumps and error reports untouched for a week, plus old agent and LibreOffice scratch.", f(temp_files)),
@@ -35,6 +37,10 @@ pub fn build() -> Vec<Rule> {
         Rule::new("memory-dump", YourCall, "Blue-screen memory dump", "Full crash dump. Keep it while you are still fixing crashes.", f(memory_dump)).admin(),
         Rule::new("gradle", YourCall, "Gradle caches", "Libraries and build outputs Gradle downloaded. The next build downloads them again, so it is slower once.", f(gradle))
             .busy_when(&["studio64.exe", "idea64.exe"], vec![], "Android Studio or IntelliJ is open, close it to clear this".into()),
+        Rule::new("rust-target", YourCall, "Idle Rust builds", "Build output (target folders) of Rust projects not built for a week, the programs in it too. The next cargo build makes it again, slowly.", f(rust_targets))
+            .busy_when(&["cargo.exe", "rustc.exe"], vec![], "Rust is building something, wait until it is done".into()),
+        Rule::new("claude-sessions", YourCall, "Large old Claude session folders", "Shown, never cleaned: they can hold the only copy of your files. Delete them in Claude: Settings > This computer > System > Storage.", f(claude_sessions)),
+        Rule::new("resolve-cache", YourCall, "DaVinci Resolve cache", "Shown, never cleaned: it sits in your Videos folder. Resolve clears render files (Playback > Delete Render Cache); optimized media you delete by hand.", f(resolve_cache)),
         Rule::new("win-temp", Windows, "Windows temp and update leftovers", "Windows Temp, old Windows Update downloads and error reports.", f(win_temp)).admin(),
         Rule::new("delivery-opt", Windows, "Delivery Optimization cache", "Update pieces Windows keeps to share with other PCs.", f(delivery_opt)).admin(),
         Rule::new("win-logs", Windows, "Old Windows log files", "Logs Windows wrote more than a week ago, plus its system temp folder. Folders stay.", f(win_logs)).admin(),
@@ -61,8 +67,24 @@ static VERSION_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+(\.\d+)
 
 // ------------------------------------------------------------------ leftovers
 
-fn updaters(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
-    g(&[&K.local, "*-updater"]).into_iter().filter(|d| is_dir(d)).map(Item::path).collect()
+fn updaters(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
+    let mut out: Vec<Item> = g(&[&K.local, "*-updater"]).into_iter().filter(|d| is_dir(d)).map(Item::path).collect();
+    for d in ollama_installers(&join(&K.local, "Ollama"), 3.0) {
+        // an open app offers "restart to update" and needs the file for that
+        if ctx.running(&["ollama app.exe", "ollamasetup.exe"], &[]) {
+            sk.push(skip(&d, "Ollama is open"));
+        } else {
+            out.push(Item::labelled(d, "Ollama installer"));
+        }
+    }
+    out
+}
+
+/// Installers the Ollama app downloaded to updates_v2\<hash>\OllamaSetup.exe, idle for `days`. It empties the folder
+/// itself after installing one, so what stays behind was updated another way, and it downloads a missing one again:
+/// https://github.com/ollama/ollama/blob/main/app/updater/updater.go
+fn ollama_installers(base: &str, days: f64) -> Vec<String> {
+    g(&[base, "updates_v2", "*"]).into_iter().filter(|d| is_dir(d) && idle_days(d, true) > days).collect()
 }
 
 fn nvidia(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
@@ -215,7 +237,26 @@ fn codex(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
             out.push(Item::path(tmp));
         }
     }
+    for cache in g(&[&K.local, "Packages", "OpenAI.Codex_*", "LocalCache"]) {
+        for d in codex_installers(&cache, 1.0) {
+            // the app's own process is ChatGPT.exe
+            if ctx.running(&["codex.exe", "chatgpt.exe"], &[]) {
+                sk.push(skip(&d, "Codex is running"));
+            } else {
+                out.push(Item::labelled(&d, format!("Codex runtime installer {}", file_name(&d))));
+            }
+        }
+    }
     out
+}
+
+/// Where the Codex app downloads its runtime (primary-download) and unpacks it for Windows to install
+/// (codex-windows-runtime-framework-<random>). The runtime itself is installed under WindowsApps. Read from the app's
+/// own code (app.asar, 26.1218): a missing download starts from zero, and leftover staging folders are deleted.
+fn codex_installers(cache: &str, days: f64) -> Vec<String> {
+    let mut v = g(&[cache, "primary-download"]);
+    v.extend(g(&[cache, "codex-windows-runtime-framework-*"]));
+    v.into_iter().filter(|d| is_dir(d) && idle_days(d, true) > days).collect()
 }
 
 fn pkg_caches(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
@@ -278,6 +319,12 @@ fn rel(base: &str, p: &str) -> String {
     p.get(base.trim_end_matches('\\').len() + 1..).unwrap_or(p).to_string()
 }
 
+/// Finished Claude Code sessions: Temp\claude\<project>\<session> and Temp\claude\s\<session>\scratchpad. Nothing in a
+/// folder says its session is over, so a week without changes stands in for that.
+fn agent_scratch(base: &str, days: f64) -> Vec<String> {
+    g(&[base, "*", "*"]).into_iter().filter(|d| is_dir(d) && idle_days(d, true) > days).collect()
+}
+
 fn temp_files(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
     let mut out = Vec::new();
     for e in g(&[&K.temp, "*"]) {
@@ -290,10 +337,8 @@ fn temp_files(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
             out.push(Item::sized(e, size));
         }
     }
-    for d in g(&[&K.temp, "claude", "*", "*"]) {
-        if is_dir(&d) && idle_days(&d, true) > 7.0 {
-            out.push(Item::labelled(&d, format!("old agent session scratch {}", short(file_name(&d), 8))));
-        }
+    for d in agent_scratch(&join(&K.temp, "claude"), 7.0) {
+        out.push(Item::labelled(&d, format!("old agent session scratch {}", short(file_name(&d), 8))));
     }
     for d in g(&[&K.drive_temp, "lo_*"]) {
         if idle_days(&d, false) > 1.0 {
@@ -328,7 +373,8 @@ fn inet_cache(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
     v.into_iter().filter(|d| is_dir(d)).map(|d| Item::labelled(&d, format!("Internet cache {}", rel(&b, &d)))).collect()
 }
 
-const WALK_SKIP: [&str; 5] = [".git", "node_modules", "AppData", ".venv", "venv"];
+// "target" is Rust's build output: tens of thousands of files and no projects.
+const WALK_SKIP: [&str; 6] = [".git", "node_modules", "AppData", ".venv", "venv", "target"];
 
 /// Every folder below the roots, never through links, not descending into WALK_SKIP names.
 fn walk_dirs(roots: &[String], visit: &mut dyn FnMut(&str)) {
@@ -379,6 +425,48 @@ fn node_modules(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
     out
 }
 
+/// Folders directly in the home folder that hold a Git repo or a Rust project.
+fn home_repos(home: &str) -> Vec<String> {
+    let kids = children(home, true).unwrap_or_default().into_iter().filter(|(_, m)| m.is_dir()).map(|(p, _)| p);
+    kids.filter(|p| !file_name(p).starts_with('.') && (paths::exists(&join(p, ".git")) || is_file(&join(p, "Cargo.toml")))).collect()
+}
+
+/// A folder Cargo made for its build output: Cargo.toml beside it, and Cargo's own CACHEDIR.TAG inside.
+/// "cargo clean" deletes the whole folder, and with --target-dir it refuses one without this signature:
+/// https://github.com/rust-lang/cargo/blob/master/src/ops/cargo_clean.rs
+fn is_cargo_target(dir: &str) -> bool {
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let tag = join(dir, "CACHEDIR.TAG");
+    paths::parent(dir).is_some_and(|p| is_file(&join(p, "Cargo.toml"))) && !paths::is_link(&tag) && std::fs::read(&tag).is_ok_and(|t| t.starts_with(SIGNATURE))
+}
+
+/// Cargo target folders below the roots with nothing changed inside for `days`: path, size, last change.
+fn idle_cargo_targets(roots: &[String], days: f64) -> Vec<(String, u64, SystemTime)> {
+    let mut found = Vec::new();
+    walk_dirs(roots, &mut |d| {
+        if file_name(d) == "target" && is_cargo_target(d) {
+            found.push(d.to_string());
+        }
+    });
+    found.sort();
+    found.dedup();
+    found.into_iter().map(|d| { let (size, newest) = tree_stats(&d); (d, size, newest) }).filter(|(_, _, newest)| days_since(*newest) > days).collect()
+}
+
+fn rust_targets(ctx: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
+    let mut roots = project_roots();
+    roots.extend(home_repos(&K.home).into_iter().filter(|r| !project_roots().iter().any(|p| same_path(p, r))));
+    let mut out = Vec::new();
+    for (d, size, newest) in idle_cargo_targets(&roots, 7.0) {
+        if ctx.running(&[], std::slice::from_ref(&d)) {
+            sk.push(skip(&d, "a program in it is running"));
+        } else {
+            out.push(Item { label: format!("{}, last built {}", rel(&K.home, &d), day(newest)), ..Item::sized(&d, size) });
+        }
+    }
+    out
+}
+
 const PARTIAL_ENDS: [&str; 4] = [".crdownload", ".part", ".partial", ".opdownload"];
 
 fn partial(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
@@ -408,6 +496,29 @@ fn recycle(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
         Some((bytes, items)) if items > 0 => vec![Item::action(format!("Recycle Bin ({items} items)"), Action::EmptyRecycleBin, Some(bytes))],
         _ => Vec::new(),
     }
+}
+
+fn day(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%-d %b %Y").to_string()
+}
+
+/// Folders of 100 MB or more, idle for `days`, listed with size and date but never offered for cleaning.
+fn show_only(dirs: Vec<String>, days: f64, why: &str) -> Vec<Skip> {
+    let sized = dirs.into_iter().filter(|d| is_dir(d)).map(|d| { let (size, newest) = tree_stats(&d); (d, size, newest) });
+    sized.filter(|(_, size, newest)| *size >= 100 << 20 && days_since(*newest) > days).map(|(d, size, newest)| skip(format!("{d} ({}, last changed {})", crate::disk::format_size(size), day(newest)), why)).collect()
+}
+
+/// Folders Claude's desktop app gives to chats without a project. Its README.txt in Claude-Data says that what is
+/// deleted there cannot be recovered, and to free space from Claude's own settings.
+fn claude_sessions(_: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
+    sk.extend(show_only(g(&[&K.local, "Claude-Data", "*", "scratch-workspaces", "*", "*", "*"]), 7.0, "may hold your files, delete it in Claude"));
+    Vec::new()
+}
+
+/// Resolve's render cache and optimized media, when its cache location is the Videos folder. The guard protects Videos.
+fn resolve_cache(_: &ScanContext, sk: &mut Vec<Skip>) -> Vec<Item> {
+    sk.extend(show_only(vec![join(&K.home, r"Videos\CacheClip")], -1.0, "in your Videos folder, which this app never cleans"));
+    Vec::new()
 }
 
 fn shader_cache(_: &ScanContext, _: &mut Vec<Skip>) -> Vec<Item> {
@@ -598,6 +709,41 @@ pub const LAUNCHERS: &[Launcher] = &[
     Launcher("Zoom installer downloads", &[r"{R}\Zoom\ZoomDownload"], &["zoom.exe"]),
 ];
 
+/// An app that shows web pages inside its window. Only cache folders with these names are cleared: its Service Worker
+/// and IndexedDB folders can hold things the app can't fetch again.
+pub struct WebView {
+    pub label: &'static str,
+    pub roots: &'static [&'static str],
+    /// How many levels below a root to look.
+    pub depth: usize,
+    pub caches: &'static [&'static str],
+    pub processes: &'static [&'static str],
+    pub open: &'static str,
+}
+
+pub const WEB_VIEWS: &[WebView] = &[
+    // Microsoft's own steps empty the whole Wef folder, which also removes sideloaded add-ins. This keeps those:
+    // https://learn.microsoft.com/office/dev/add-ins/testing/clear-cache
+    WebView {
+        label: "Office add-ins",
+        roots: &[r"{L}\Microsoft\Office\16.0\Wef\webview2"],
+        depth: 5,
+        caches: &["cache", "code cache", "gpucache"],
+        processes: &["winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe", "msaccess.exe", "mspub.exe", "visio.exe", "winproj.exe"],
+        open: "An Office app",
+    },
+    // Chromium drops entries from these two whenever it needs room, so WhatsApp can't rely on them. IndexedDB and
+    // Service Worker may hold chats and media: https://www.chromium.org/developers/design-documents/network-stack/disk-cache/
+    WebView {
+        label: "WhatsApp",
+        roots: &[r"{L}\Packages\5319275A.WhatsAppDesktop_*\LocalCache\EBWebView\Default"],
+        depth: 0,
+        caches: &["cache", "code cache"],
+        processes: &["whatsapp.root.exe", "whatsapp.exe"],
+        open: "WhatsApp",
+    },
+];
+
 const GPU_CACHE_NAMES: [&str; 6] = ["gpucache", "dawncache", "dawngraphitecache", "dawnwebgpucache", "grshadercache", "shadercache"];
 
 /// Is this folder a browser cache, judged by its name and what is directly inside it?
@@ -655,6 +801,19 @@ fn app_rule(app: &App) -> Rule {
         .busy_when(app.2, dirs, format!("{} is open, close it to clear this", app.0))
 }
 
+/// cache_dirs() limited to folders with one of these (lower-case) names.
+fn named_caches(root: &str, depth: usize, names: &[&str]) -> Vec<String> {
+    cache_dirs(root, depth).into_iter().filter(|p| names.contains(&file_name(p).to_lowercase().as_str())).collect()
+}
+
+fn web_view_rule(w: &'static WebView) -> Rule {
+    let find: super::Finder = Arc::new(move |_, _| {
+        w.roots.iter().flat_map(|pat| glob(&expand(pat))).filter(|r| is_dir(r)).flat_map(|r| named_caches(&r, w.depth, w.caches)).map(Item::path).collect()
+    });
+    Rule::new(&format!("cache-{}", w.label.to_lowercase().replace(' ', "-")), RuleGroup::Apps, w.label, "Web cache folders", find)
+        .busy_when(w.processes, vec![], format!("{} is open, close it to clear this", w.open))
+}
+
 fn launcher_rule(l: &Launcher) -> Rule {
     let first = l.0.split(' ').next().unwrap_or(l.0);
     let pats: Vec<String> = l.1.iter().map(|s| s.to_string()).collect();
@@ -694,6 +853,138 @@ mod tests {
         let old: Vec<String> = old_versions(&join(&t, "v"), &[]).iter().map(|p| file_name(p).to_string()).collect();
         assert_eq!(old, ["1.2.3"]);
         let _ = fs::remove_dir_all(&t);
+    }
+
+    /// An empty folder of its own for one test.
+    fn temp(name: &str) -> String {
+        let t = std::env::temp_dir().join(format!("st-{name}-{}", std::process::id())).to_string_lossy().into_owned();
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+        t
+    }
+
+    fn put(base: &str, file: &str, text: &str) {
+        let p = join(base, file);
+        fs::create_dir_all(paths::parent(&p).unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn rels(base: &str, found: Vec<String>) -> Vec<String> {
+        let mut v: Vec<String> = found.iter().map(|p| rel(base, p)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn finds_only_target_folders_cargo_made() {
+        let t = temp("cargo");
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.";
+        put(&t, r"app\Cargo.toml", "");
+        put(&t, r"app\target\CACHEDIR.TAG", tag);
+        put(&t, r"app\target\debug\app.exe", "x");
+        // a target folder inside a build is part of that build
+        put(&t, r"app\target\package\dep\Cargo.toml", "");
+        put(&t, r"app\target\package\dep\target\CACHEDIR.TAG", tag);
+        // no Cargo.toml beside it, no tag in it, another tool's tag
+        put(&t, r"marketing\target\CACHEDIR.TAG", tag);
+        put(&t, r"mine\Cargo.toml", "");
+        put(&t, r"mine\target\list.xlsx", "x");
+        put(&t, r"odd\Cargo.toml", "");
+        put(&t, r"odd\target\CACHEDIR.TAG", "something else");
+        let roots = [t.clone()];
+        assert_eq!(rels(&t, idle_cargo_targets(&roots, -1.0).into_iter().map(|(d, _, _)| d).collect()), [r"app\target"]);
+        assert!(idle_cargo_targets(&roots, 7.0).is_empty(), "built today");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn home_repos_are_git_or_rust_folders() {
+        let t = temp("home");
+        put(&t, r"repo\.git\HEAD", "");
+        put(&t, r"rust\Cargo.toml", "");
+        put(&t, r"Pictures\a.jpg", "");
+        put(&t, r".tool\.git\HEAD", "");
+        put(&t, r"deep\er\.git\HEAD", "");
+        assert_eq!(rels(&t, home_repos(&t)), ["repo", "rust"]);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn web_views_lose_only_their_web_cache() {
+        let by = |label: &str| WEB_VIEWS.iter().find(|w| w.label == label).unwrap();
+        let t = temp("webview");
+        let whatsapp = by("WhatsApp");
+        for f in [r"Cache\Cache_Data\f", r"Code Cache\js\f", r"GPUCache\index", r"Service Worker\CacheStorage\f", r"Service Worker\ScriptCache\f", r"IndexedDB\Cache\index", r"WebStorage\1\Cache\index", r"Local Storage\f"] {
+            put(&t, &format!(r"wa\Default\{f}"), "x");
+        }
+        assert_eq!(rels(&t, named_caches(&join(&t, r"wa\Default"), whatsapp.depth, whatsapp.caches)), [r"wa\Default\Cache", r"wa\Default\Code Cache"]);
+
+        let office = by("Office add-ins");
+        // the three depths Office uses
+        for d in [r"2\EBWebView\Default", r"2\0\EBWebView\Default", r"id_ADAL\2\1\EBWebView\Default"] {
+            for f in [r"Cache\Cache_Data\f", r"Code Cache\js\f", r"GPUCache\index", r"Service Worker\CacheStorage\f", r"IndexedDB\f", r"Local Storage\f"] {
+                put(&t, &format!(r"wef\{d}\{f}"), "x");
+            }
+        }
+        let found = rels(&t, named_caches(&join(&t, "wef"), office.depth, office.caches));
+        assert_eq!(found.len(), 9, "{found:?}");
+        assert!(found.iter().all(|p| ["Cache", "Code Cache", "GPUCache"].contains(&file_name(p))));
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn installers_and_scratch_wait_until_they_are_idle() {
+        let t = temp("staged");
+        put(&t, r"Ollama\updates_v2\05da\OllamaSetup.exe", "x");
+        put(&t, r"Ollama\db.sqlite", "chats");
+        put(&t, r"LocalCache\primary-download\2a0a\partial.msix", "x");
+        put(&t, r"LocalCache\codex-windows-runtime-framework-EfpfDP\r.msix", "x");
+        put(&t, r"LocalCache\codex-windows-runtime-framework-EfpfDP.cleanup", "");
+        put(&t, r"LocalCache\Roaming\Codex\Local Storage\f", "x");
+        put(&t, r"claude\s\310423960067\scratchpad\a.txt", "x");
+        put(&t, r"claude\0013b12de85a9331\3f49c4ec\tasks\b.output", "x");
+        put(&t, r"claude\cache-break-state-1.json", "x");
+        let all = |days: f64| {
+            let mut v = ollama_installers(&join(&t, "Ollama"), days);
+            v.extend(codex_installers(&join(&t, "LocalCache"), days));
+            v.extend(agent_scratch(&join(&t, "claude"), days));
+            rels(&t, v)
+        };
+        assert_eq!(all(-1.0), [r"LocalCache\codex-windows-runtime-framework-EfpfDP", r"LocalCache\primary-download", r"Ollama\updates_v2\05da", r"claude\0013b12de85a9331\3f49c4ec", r"claude\s\310423960067"]);
+        assert!(all(1.0).is_empty(), "written just now");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn personal_folders_are_shown_and_never_offered() {
+        let t = temp("shown");
+        put(&t, r"small\a.txt", "x");
+        put(&t, r"big\clip.mov", "");
+        fs::OpenOptions::new().write(true).open(join(&t, r"big\clip.mov")).unwrap().set_len(200 << 20).unwrap();
+        let shown = show_only(vec![join(&t, "small"), join(&t, "big"), join(&t, "gone")], -1.0, "yours");
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].what.contains(r"\big (200 MB, last changed ") && shown[0].why == "yours", "{:?}", shown[0]);
+        assert!(show_only(vec![join(&t, "big")], 7.0, "yours").is_empty(), "changed today");
+        let _ = fs::remove_dir_all(&t);
+
+        let ctx = ScanContext::new(super::super::ProcessSnapshot::default());
+        for r in build().iter().filter(|r| ["claude-sessions", "resolve-cache"].contains(&r.id.as_str())) {
+            assert!((r.find)(&ctx, &mut Vec::new()).is_empty(), "{} must not offer anything", r.id);
+        }
+        // and if a rule ever did, the guard still refuses the Videos folder, where Resolve also keeps saved stills
+        assert!(super::super::guard::PROTECTED_PATTERNS.contains(&r"{H}\Videos"));
+    }
+
+    #[test]
+    fn new_rules_start_where_they_should() {
+        let rules = build();
+        let get = |id: &str| rules.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no rule {id}"));
+        for id in ["rust-target", "claude-sessions", "resolve-cache"] {
+            assert!(get(id).group == RuleGroup::YourCall && !get(id).default_checked, "{id}");
+        }
+        for (id, app) in [("rust-target", "cargo.exe"), ("rust-target", "rustc.exe"), ("cache-office-add-ins", "excel.exe"), ("cache-whatsapp", "whatsapp.root.exe")] {
+            assert!(get(id).busy.as_ref().is_some_and(|b| b.names.iter().any(|n| n == app)), "{id} must wait for {app}");
+        }
     }
 
     #[test]

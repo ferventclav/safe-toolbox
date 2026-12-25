@@ -49,6 +49,29 @@ music or downloads. The NVIDIA addition uses the same version gate as the NVIDIA
 only versions at or below the driver `nvidia-smi` reports as installed, only folders named
 exactly like a version, and only after a day without changes.
 
+### Added in Dec 2026
+
+A manual cleanup of one laptop found these folders and the app did not. The first two are common
+on ordinary PCs. The last three are for people who run local AI or write code, so they fail the
+first test on their own. They are in because each one extends a kind of row the app already has
+(update installers, Codex runtimes, idle `node_modules` and Gradle), and a PC without those tools
+never sees them.
+
+| Addition | Size | Regenerable (source) | Limits |
+|---|---|---|---|
+| Office add-ins: `Cache`, `Code Cache` and `GPUCache` under `Office\16.0\Wef\webview2` | 1 GB on that laptop | Microsoft's own steps empty the whole `Wef` folder ([clear the Office cache](https://learn.microsoft.com/office/dev/add-ins/testing/clear-cache)) | Sideloaded add-ins, sign-ins, Service Worker and IndexedDB stay, so this clears less than Microsoft's steps. Skipped while an Office app is open. |
+| WhatsApp desktop: `EBWebView\Default\Cache` and `Code Cache` | 600 MB | Chromium drops entries from its disk cache whenever it needs room ([Chromium disk cache](https://www.chromium.org/developers/design-documents/network-stack/disk-cache/)), so an app cannot keep its only copy there | Exactly these two folders, directly in `Default`. `Service Worker` (2.6 GB there) and `IndexedDB` may hold chats and media and are never picked. Folder layout read from version 2.2649. |
+| Ollama installers: `Ollama\updates_v2\<hash>` (in "App update installers") | 2 GB | Ollama's updater empties this folder itself and downloads a missing installer again ([updater.go](https://github.com/ollama/ollama/blob/main/app/updater/updater.go), [updater_windows.go](https://github.com/ollama/ollama/blob/main/app/updater/updater_windows.go)) | Idle for 3 days and the Ollama app closed: an open app needs the file for "restart to update". Models and chats are elsewhere. |
+| Codex runtime installers: `LocalCache\primary-download` and `codex-windows-runtime-framework-*` (in "Old Codex runtimes") | 430 MB each | No public source, so this was read from the app itself (`app.asar`, 26.1218): a missing download starts from zero, and the app deletes leftover staging folders. The runtime is installed under `WindowsApps` | Idle for a day and Codex closed. The app's process is `ChatGPT.exe`, so both names count. |
+| Idle Rust builds: Cargo's `target` folders, in "Your call" | 7 GB for one project | `cargo clean` deletes the whole folder ([cargo_clean.rs](https://github.com/rust-lang/cargo/blob/master/src/ops/cargo_clean.rs)) | `Cargo.toml` beside it and Cargo's own signature in `CACHEDIR.TAG`, the check `cargo clean --target-dir` makes. Nothing changed inside for 7 days, no `cargo` or `rustc` running, no program running from it. Unticked, because the next build is slow and the built programs go too. Also looks in Git and Rust folders directly under the home folder. |
+
+Two folders from the same cleanup are **shown and never cleaned**. Their rows are in "Your call" with
+size and date but no tick box to use, and say where to clear them. They are listed under Rejected.
+
+Finished Claude Code scratch in `Temp\claude\s\<session>\scratchpad` needed no new rule. "Old temp
+files" already finds it, and a test now covers that layout. The manual cleanup took sessions from
+the last week, which the rule leaves alone on purpose: nothing in the folder says that a session is over.
+
 ## Rejected
 
 | Idea | Why not |
@@ -62,7 +85,9 @@ exactly like a version, and only after a day without changes.
 | Browser cookies, history, sessions, saved logins | Personal data; clearing it signs people out. |
 | Chat history (Claude Code transcripts, Discord, and so on) | Personal data, and Claude Code already expires its own transcripts (spec). |
 | Spotify song cache and offline downloads | Mixed with offline music; Spotify's own Settings > Storage > Clear cache is the safe route. Only Spotify's embedded browser cache is cleared. |
-| WhatsApp desktop | No reliable source on its folder layout; media may sit next to caches. |
+| WhatsApp desktop, everything except `Cache` and `Code Cache` | `Service Worker\CacheStorage` and `IndexedDB` may hold media and chats, and there is no source that says otherwise. |
+| Claude session folders (`Claude-Data\*\scratch-workspaces`) | Shown, never cleaned. They hold whatever a chat made or was given, so they can be the only copy. Claude's `README.txt` in `Claude-Data` says that what is deleted there cannot be recovered, and sends people to Settings > This computer > System > Storage. |
+| DaVinci Resolve cache (`Videos\CacheClip`) | Shown, never cleaned. Like the Adobe caches it is for creators and its location can be changed. It is also inside Videos, which the guard protects and the README promises not to touch, next to `.gallery`, where Resolve keeps saved stills. Resolve clears its own render cache (Playback > Delete Render Cache); optimized media is deleted from the folder by hand. Clearing it here would need the guard's first exception. |
 | Hibernation file, page file, System Restore points | System settings and safety nets, not caches. |
 | Windows event logs (`.evtx`) | Needed to diagnose problems. Old text logs in `Windows\Logs` are cleared instead, as Disk Cleanup does. |
 | Windows Installer cache, Package Cache | Deleting them breaks repair and uninstall. Protected. |
