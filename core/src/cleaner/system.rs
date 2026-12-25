@@ -152,8 +152,37 @@ pub fn select_old(packages: &[DriverPackage], infs_in_use: &HashSet<String>) -> 
     (old, skipped)
 }
 
-/// Third-party driver packages, listed language-neutrally through the DISM PowerShell module. Needs admin.
+static DRIVER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<Driver DriverName="(oem\d+\.inf)">(.*?)</Driver>"#).unwrap());
+
+/// Reads "pnputil /enum-drivers /format xml", which names its fields the same in every language. None when it isn't
+/// that, or when a package lacks a field the comparison needs.
+fn parse_pnputil(xml: &str) -> Option<Vec<DriverPackage>> {
+    if !xml.contains("<PnpUtil") {
+        return None;
+    }
+    let field = |body: &str, name: &str| {
+        let (_, rest) = body.split_once(&format!("<{name}>"))?;
+        let v = rest.split_once(&format!("</{name}>"))?.0.trim();
+        Some(v.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+    };
+    DRIVER
+        .captures_iter(xml)
+        .map(|c| {
+            // "01/18/2022 1.0.9301.1": the date, then the version
+            let version = field(&c[2], "DriverVersion")?;
+            Some(DriverPackage { published_name: c[1].to_string(), original_name: field(&c[2], "OriginalName")?, provider: field(&c[2], "ProviderName")?, version: VersionKey::parse(version.split_whitespace().last()?) })
+        })
+        .collect()
+}
+
+/// Third-party driver packages. pnputil lists them in a fraction of a second; an older one without XML leaves it to
+/// the DISM PowerShell module, which gives the same list in about 20 seconds and needs admin.
 pub fn list_third_party_drivers() -> Result<Vec<DriverPackage>, String> {
+    let quick = proc::run_simple(&join(&K.windows, r"System32\pnputil.exe"), ["/enum-drivers", "/format", "xml"], minutes(1));
+    if quick.ok()
+        && let Some(found) = parse_pnputil(&quick.output).filter(|f| !f.is_empty()) {
+            return Ok(found);
+        }
     let script = "Get-WindowsDriver -Online | Where-Object { -not $_.InBox -and $_.Driver -like 'oem*' } | \
                   ForEach-Object { [pscustomobject]@{ published = $_.Driver; original = (Split-Path $_.OriginalFileName -Leaf); provider = \"$($_.ProviderName)\"; version = \"$($_.Version)\" } } | \
                   ConvertTo-Json -Compress";
@@ -258,6 +287,15 @@ mod tests {
         assert_eq!(old.iter().map(|(p, _)| p.published_name.as_str()).collect::<Vec<_>>(), ["oem1.inf"]);
         assert_eq!(old[0].1.to_string(), "23.0");
         assert_eq!(skipped[0].0.published_name, "oem3.inf");
+    }
+
+    #[test]
+    fn reads_the_driver_list_of_pnputil() {
+        let xml = r#"<?xml version="1.0"?><PnpUtil Version="10.0"><Driver DriverName="oem95.inf"><OriginalName>a.inf</OriginalName><ProviderName>Smith &amp; Co</ProviderName><DriverVersion>01/18/2022 1.0.9301.1</DriverVersion></Driver></PnpUtil>"#;
+        let p = parse_pnputil(xml).unwrap();
+        assert_eq!((p[0].published_name.as_str(), p[0].original_name.as_str(), p[0].provider.as_str(), p[0].version.to_string().as_str()), ("oem95.inf", "a.inf", "Smith & Co", "1.0.9301.1"));
+        assert!(parse_pnputil("Microsoft PnP Utility\nPublished Name: oem1.inf").is_none());
+        assert!(parse_pnputil(&xml.replace("<OriginalName>a.inf</OriginalName>", "")).is_none(), "a package without its name makes the whole list unusable");
     }
 
     #[test]

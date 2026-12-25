@@ -14,7 +14,9 @@ use crate::tools;
 
 pub const ATTR_READONLY: u32 = 0x1;
 pub const ATTR_DIRECTORY: u32 = 0x10;
+pub const ATTR_SPARSE: u32 = 0x200;
 pub const ATTR_REPARSE: u32 = 0x400;
+pub const ATTR_COMPRESSED: u32 = 0x800;
 pub const ATTR_OFFLINE: u32 = 0x1000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -220,12 +222,24 @@ fn mtime(m: &fs::Metadata) -> SystemTime {
     m.modified().unwrap_or_else(|_| SystemTime::now())
 }
 
-/// Total bytes of a file or folder tree. Links and placeholders are not followed or counted.
+/// What deleting the file gives back. A half-filled (sparse) file takes far less room than its length says: Windows'
+/// Delivery Optimization cache read 10.7 GB by length and took 2.8 GB.
+fn on_disk(path: &str, m: &fs::Metadata) -> u64 {
+    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    if m.file_attributes() & (ATTR_SPARSE | ATTR_COMPRESSED) == 0 {
+        return m.len();
+    }
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(&windows::core::HSTRING::from(path), Some(&mut high)) };
+    if low == u32::MAX { m.len() } else { (u64::from(high) << 32 | u64::from(low)).min(m.len()) }
+}
+
+/// Bytes a file or folder tree takes on the drive. Links and placeholders are not followed or counted.
 pub fn tree_size(path: &str) -> u64 {
     let Ok(m) = fs::symlink_metadata(path) else { return 0 };
     let a = m.file_attributes();
     if a & ATTR_DIRECTORY == 0 {
-        return m.len();
+        return on_disk(path, &m);
     }
     if a & ATTR_REPARSE != 0 {
         return 0;
@@ -234,7 +248,7 @@ pub fn tree_size(path: &str) -> u64 {
     let mut stack = vec![path.to_string()];
     while let Some(d) = stack.pop() {
         for (p, m) in children(&d, true).unwrap_or_default() {
-            if m.is_dir() { stack.push(p) } else { total += m.len() }
+            if m.is_dir() { stack.push(p) } else { total += on_disk(&p, &m) }
         }
     }
     total
@@ -256,7 +270,7 @@ pub fn tree_stats(path: &str) -> (u64, SystemTime) {
         };
         for (p, m) in kids {
             newest = newest.max(mtime(&m));
-            if m.is_dir() { stack.push(p) } else { total += m.len() }
+            if m.is_dir() { stack.push(p) } else { total += on_disk(&p, &m) }
         }
     }
     (total, newest)
@@ -447,6 +461,12 @@ mod tests {
         let found: Vec<String> = g(&[&t, "app-*"]).iter().map(|p| file_name(p).to_string()).collect();
         assert_eq!(found, ["app-1.0", "app-2.0"]);
         assert_eq!(tree_size(&t), 1000);
+        // a file that is 50 MB long and has almost nothing in it
+        let hollow = join(&t, "hollow.bin");
+        fs::write(&hollow, b"x").unwrap();
+        assert!(std::process::Command::new("fsutil").args(["sparse", "setflag", &hollow]).output().unwrap().status.success());
+        fs::OpenOptions::new().write(true).open(&hollow).unwrap().set_len(50_000_000).unwrap();
+        assert!(tree_size(&t) < 200_000 && tree_stats(&t).0 < 200_000, "{}", tree_size(&t));
         assert!(idle_days(&t, true) < 1.0);
         let _ = fs::remove_dir_all(&t);
     }

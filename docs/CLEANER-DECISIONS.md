@@ -102,12 +102,13 @@ clearing the app caches it never sees. `reference/engine.py` (commit d39bc01) an
   `cleanmgr /sagerun:777` once at the end of Clean, and clears the values again in a
   `finally`. The runner sits behind an interface and is tested with a fake registry.
   Windows.old and ESD files are off by default (rollback and Reset this PC need them).
-- **Old driver versions** (off by default): listed with the DISM API through the
-  `Microsoft.Dism` NuGet package (MIT), because `pnputil /enum-drivers` prints English-only
-  labels and would find nothing on other languages. Grouped by original INF plus provider; the
-  newest version and any tie stay; packages a device uses now are skipped; deleted with
-  `pnputil /delete-driver` and never `/force`, so Windows refuses anything still in use
-  ("Windows kept it").
+- **Old driver versions** (off by default): listed with `pnputil /enum-drivers /format xml`,
+  whose field names are the same in every Windows language. That takes under a second. A
+  `pnputil` without XML output, or a list with a field missing, falls back to
+  `Get-WindowsDriver` (DISM), which takes about 20 seconds. Grouped by original INF plus
+  provider; the newest version and any tie stay; packages a device uses now are skipped;
+  deleted with `pnputil /delete-driver` and never `/force`, so Windows refuses anything still
+  in use ("Windows kept it").
 - **Opt-in, in "Your call"**: the DirectX shader cache (leaves the protected list) and the
   full blue-screen dump `C:\Windows\MEMORY.DMP` (admin). Minidumps stay protected.
 - **Left out**, as the spec says: Disk Cleanup's Downloads and "User file versions"
